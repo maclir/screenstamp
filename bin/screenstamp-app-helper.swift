@@ -411,17 +411,21 @@ func entryLabel(_ entry: WindowEntry) -> String {
     return entry.app_name
 }
 
-func printAppSummary(entries: [WindowEntry], action: String) {
+func printAppSummary(entries: [WindowEntry], action: String, skipped: [Int: String] = [:]) {
     guard !entries.isEmpty else {
         print("\(action) 0 app placement(s).")
         return
     }
-    print("\(action) \(entries.count) app placement(s):")
+    if skipped.isEmpty {
+        print("\(action) \(entries.count) app placement(s):")
+    } else {
+        print("\(action) \(entries.count - skipped.count) of \(entries.count) app placement(s):")
+    }
 
     var labels: [(name: String, target: String)] = []
     var maxNameLen = 0
 
-    for entry in entries {
+    for (i, entry) in entries.enumerated() {
         let nameStr = entryLabel(entry)
 
         let rolePadded = entry.display_role.padding(toLength: 10, withPad: " ", startingAt: 0)
@@ -446,7 +450,7 @@ func printAppSummary(entries: [WindowEntry], action: String) {
         if nameStr.count > maxNameLen {
             maxNameLen = nameStr.count
         }
-        labels.append((name: nameStr, target: targetStr))
+        labels.append((name: nameStr, target: skipped[i].map { "\(targetStr) [skipped: \($0)]" } ?? targetStr))
     }
 
     let colWidth = max(maxNameLen + 2, 24)
@@ -487,7 +491,8 @@ func saveApps(displaysPath: String, outputPath: String) {
     let sortedWins = rawWins.filter {
         let layer = $0[kCGWindowLayer as String] as? Int ?? -1
         let alpha = $0[kCGWindowAlpha as String] as? Double ?? 1.0
-        return layer == 0 && alpha > 0.5
+        let wid = $0[kCGWindowNumber as String] as? Int ?? 0
+        return layer == 0 && alpha > 0.5 && isWindowOrderedIn(wid)
     }.sorted {
         let b1 = $0[kCGWindowBounds as String] as? [String: Any] ?? [:]
         let b2 = $1[kCGWindowBounds as String] as? [String: Any] ?? [:]
@@ -986,6 +991,52 @@ func switchToSpace(_ space: (dispId: String, spaceId: UInt64)) {
 
 // MARK: - Window acquisition
 
+typealias WindowIsOrderedInFunc = @convention(c) (CGSConnectionID, UInt32, UnsafeMutablePointer<Bool>) -> Int32
+private let windowIsOrderedInFunc: WindowIsOrderedInFunc? = {
+    guard let handle = dlopen(nil, RTLD_NOW),
+          let sym = dlsym(handle, "SLSWindowIsOrderedIn") ?? dlsym(handle, "CGSWindowIsOrderedIn") else { return nil }
+    return unsafeBitCast(sym, to: WindowIsOrderedInFunc.self)
+}()
+
+/// Closed windows of apps that keep running stay in the window list; only ordered-in
+/// windows are open, whichever space they are on.
+func isWindowOrderedIn(_ wid: Int) -> Bool {
+    guard let fn = windowIsOrderedInFunc else { return true }
+    var orderedIn = false
+    return fn(CGSMainConnectionID(), UInt32(wid), &orderedIn) == 0 ? orderedIn : true
+}
+
+func openWindowIds(pid: pid_t) -> [Int] {
+    let rawWins = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return rawWins.compactMap { rw in
+        guard (rw[kCGWindowOwnerPID as String] as? pid_t) == pid,
+              (rw[kCGWindowLayer as String] as? Int) == 0,
+              let wid = rw[kCGWindowNumber as String] as? Int,
+              let b = rw[kCGWindowBounds as String] as? [String: Any],
+              (b["Width"] as? Double ?? 0) >= 250, (b["Height"] as? Double ?? 0) >= 150,
+              isWindowOrderedIn(wid) else { return nil }
+        return wid
+    }
+}
+
+@_silgen_name("CGSCopySpacesForWindows")
+func CGSCopySpacesForWindows(_ cid: CGSConnectionID, _ mask: Int32, _ wids: CFArray) -> Unmanaged<CFArray>?
+
+/// Locates the space holding any window, including ordinary desktop windows.
+func spaceLocation(ofWindow wid: Int) -> (dispId: String, spaceId: UInt64)? {
+    let cid = CGSMainConnectionID()
+    guard let ids = CGSCopySpacesForWindows(cid, 7, [wid] as CFArray)?.takeRetainedValue() as? [NSNumber],
+          let spaceId = ids.first?.uint64Value,
+          let spacesArr = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] else { return nil }
+    for d in spacesArr {
+        guard let dispId = d["Display Identifier"] as? String else { continue }
+        if (d["Spaces"] as? [[String: Any]] ?? []).contains(where: { ($0["id64"] as? UInt64) == spaceId }) {
+            return (dispId, spaceId)
+        }
+    }
+    return nil
+}
+
 func activateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> (win: AXUIElement?, winId: Int?) {
     guard let targetProfile = profiles.first(where: { $0.dir == profileDir }),
           let ref = locateChromeWindow(profileDir: profileDir, profiles: profiles) else {
@@ -1058,8 +1109,8 @@ func activateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> (win
     return (found, ref.asWinId)
 }
 
-func acquireAppWindow(_ app: NSRunningApplication) -> AXUIElement? {
-    if let spaceInfo = findSpaceForPid(app.processIdentifier) {
+func acquireAppWindow(_ app: NSRunningApplication, openWids: [Int]) -> AXUIElement? {
+    if let spaceInfo = findSpaceForPid(app.processIdentifier) ?? openWids.lazy.compactMap(spaceLocation(ofWindow:)).first {
         switchToSpace(spaceInfo)
     }
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
@@ -1207,7 +1258,7 @@ func isAlreadyPlaced(entry: WindowEntry, pid: pid_t, chromeCgWid: Int?, geom: Di
         } else {
             guard (rw[kCGWindowOwnerPID as String] as? pid_t) == pid else { continue }
         }
-        if !fullscreenWids.contains(wid) && abs(x - target.minX) < 25 && abs(y - target.minY) < 25 {
+        if !fullscreenWids.contains(wid) && isWindowOrderedIn(wid) && abs(x - target.minX) < 25 && abs(y - target.minY) < 25 {
             return true
         }
     }
@@ -1319,7 +1370,14 @@ func restoreApps(displaysPath: String, inputPath: String) {
             let res = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)
             return (res.win, res.winId)
         }
-        return (acquireAppWindow(app), nil)
+        return (acquireAppWindow(app, openWids: openWindowIds(pid: app.processIdentifier)), nil)
+    }
+
+    func hasOpenWindow(_ entry: WindowEntry, app: NSRunningApplication) -> Bool {
+        if entry.type == "chrome_profile" {
+            return locateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles) != nil
+        }
+        return !openWindowIds(pid: app.processIdentifier).isEmpty
     }
 
     let toCycle = fullscreenEntriesToCycle(displays: displays, sortedEntries: sortedEntries, running: running, chromeProfiles: chromeProfiles)
@@ -1332,13 +1390,20 @@ func restoreApps(displaysPath: String, inputPath: String) {
         _ = exitFullScreen(win, pid: app.processIdentifier, cgWid: cgWid)
     }
 
+    var skipped: [Int: String] = [:]
     for (i, entry) in sortedEntries.enumerated() {
-        guard let geom = displays[entry.display_role] else {
-            printErr("Warning: display role '\(entry.display_role)' not found for \(entry.app_name)")
+        guard displays[entry.display_role] != nil else {
+            skipped[i] = "display not connected"
             continue
         }
+        let geom = displays[entry.display_role]!
         guard let targetApp = runningApp(for: entry, in: running) else {
-            printErr("Warning: \(entryLabel(entry)) is not running; skipped")
+            skipped[i] = "not running"
+            continue
+        }
+
+        guard hasOpenWindow(entry, app: targetApp) else {
+            skipped[i] = "no open window"
             continue
         }
 
@@ -1351,7 +1416,7 @@ func restoreApps(displaysPath: String, inputPath: String) {
 
         let acquired = acquireWindow(entry, app: targetApp)
         guard let win = acquired.win else {
-            printErr("Warning: could not identify the window for \(entryLabel(entry)); left it where it is")
+            skipped[i] = "window not identified"
             continue
         }
 
@@ -1381,7 +1446,7 @@ func restoreApps(displaysPath: String, inputPath: String) {
         }
     }
 
-    printAppSummary(entries: sortedEntries, action: "Restored")
+    printAppSummary(entries: sortedEntries, action: "Restored", skipped: skipped)
 }
 
 // MARK: - Main
