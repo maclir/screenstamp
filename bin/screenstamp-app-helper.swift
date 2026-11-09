@@ -210,51 +210,6 @@ func findStandardWindow(in windows: [AXUIElement]) -> AXUIElement? {
     return windows.first
 }
 
-func queryChromeWindowsAppleScript() -> [(x: Double, y: Double, w: Double, h: Double, title: String, allText: String)] {
-    var result: [(x: Double, y: Double, w: Double, h: Double, title: String, allText: String)] = []
-    let chromeScript = """
-    tell application "Google Chrome"
-        set out to ""
-        repeat with w in windows
-            set b to bounds of w
-            set n to name of w
-            if n is not "" then
-                set allTabs to n & " "
-                try
-                    repeat with t in tabs of w
-                        set allTabs to allTabs & (URL of t) & " " & (title of t) & " "
-                    end repeat
-                end try
-                set out to out & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "<#COL#>" & n & "<#COL#>" & allTabs & "<#ROW#>"
-            end if
-        end repeat
-        return out
-    end tell
-    """
-    if let appleScript = NSAppleScript(source: chromeScript) {
-        var error: NSDictionary?
-        let res = appleScript.executeAndReturnError(&error)
-        if let str = res.stringValue {
-            for row in str.components(separatedBy: "<#ROW#>") {
-                let parts = row.components(separatedBy: "<#COL#>")
-                if parts.count >= 2 {
-                    let coords = parts[0].split(separator: ",").compactMap { Double($0) }
-                    if coords.count == 4 {
-                        let title = parts[1]
-                        let allText = parts.count > 2 ? parts[2] : title
-                        let x = coords[0]
-                        let y = coords[1]
-                        let w = coords[2] - coords[0]
-                        let h = coords[3] - coords[1]
-                        result.append((x: x, y: y, w: w, h: h, title: title, allText: allText))
-                    }
-                }
-            }
-        }
-    }
-    return result
-}
-
 func findDisplayRole(x: Double, y: Double, w: Double, h: Double, displays: [String: DisplayGeom]) -> String? {
     let midX = x + w / 2.0
     let midY = y + h / 2.0
@@ -512,7 +467,7 @@ func saveApps(displaysPath: String, outputPath: String) {
     let displays = parseDisplays(from: displaysPath)
     let spacesInfo = querySpacesInfo(displays: displays)
     let chromeProfiles = loadChromeProfiles()
-    let chromeWindows = queryChromeWindowsAppleScript()
+    let chromeWindows = queryChromeWindowsWithIds().filter { !$0.title.isEmpty }
     var entries: [WindowEntry] = []
 
     let ignoredOwners: Set<String> = [
@@ -764,33 +719,36 @@ struct ChromeWindowRef {
     let w: Double
     let h: Double
     let cgWid: Int?
+    /// Windows tied for the closest bounds when `cgWid` is nil, e.g. two fullscreen windows on one display.
+    let cgCandidates: [Int]
 }
 
-// AppleScript window bounds and CGWindowList bounds come from the same frame, so
-// a real match is exact; anything looser can be a different window.
+// Chrome's toolbar overlays and PWA windows can sit within a few points of a browser
+// window, so the closest match wins and ties are rejected.
 let chromeCgBoundsTolerance = 20.0
 
-func queryChromeWindowsWithIds() -> [(winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)] {
+typealias ChromeASWindow = (winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)
+
+func queryChromeWindowsWithIds() -> [ChromeASWindow] {
+    // Reading `URL of tabs` as one list is one Apple event per window instead of two per tab.
     let script = """
     tell application "Google Chrome"
+        set AppleScript's text item delimiters to " "
         set out to ""
         repeat with w in windows
-            set winId to id of w
             set n to name of w
             set b to bounds of w
-            set allTabs to n & " "
+            set tabText to ""
             try
-                repeat with t in tabs of w
-                    set allTabs to allTabs & (URL of t) & " " & (title of t) & " "
-                end repeat
+                set tabText to ((URL of tabs of w) as text) & " " & ((title of tabs of w) as text)
             end try
-            set out to out & winId & "<#COL#>" & n & "<#COL#>" & allTabs & "<#COL#>" & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "<#ROW#>"
+            set out to out & (id of w) & "<#COL#>" & n & "<#COL#>" & n & " " & tabText & "<#COL#>" & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "<#ROW#>"
         end repeat
         return out
     end tell
     """
 
-    var parsed: [(winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)] = []
+    var parsed: [ChromeASWindow] = []
     guard let asObj = NSAppleScript(source: script) else { return parsed }
     var err: NSDictionary?
     guard let outStr = asObj.executeAndReturnError(&err).stringValue else { return parsed }
@@ -815,6 +773,12 @@ func queryChromeWindowsWithIds() -> [(winId: Int, title: String, allText: String
 /// Returns the CGWindowID closest to the given bounds, or nil when nothing is within tolerance
 /// or the closest distance is shared by several windows.
 func matchChromeCgWindow(x: Double, y: Double, w: Double, h: Double, among rawWins: [[String: Any]]) -> Int? {
+    let closest = closestChromeCgWindows(x: x, y: y, w: w, h: h, among: rawWins)
+    return closest.count == 1 ? closest[0] : nil
+}
+
+/// Returns every Chrome CGWindowID sharing the smallest bounds distance within tolerance.
+func closestChromeCgWindows(x: Double, y: Double, w: Double, h: Double, among rawWins: [[String: Any]]) -> [Int] {
     var scored: [(wid: Int, diff: Double)] = []
     for rw in rawWins {
         guard (rw[kCGWindowOwnerName as String] as? String) == "Google Chrome",
@@ -828,35 +792,45 @@ func matchChromeCgWindow(x: Double, y: Double, w: Double, h: Double, among rawWi
             scored.append((wid, diff))
         }
     }
-    scored.sort { $0.diff < $1.diff }
-    guard let best = scored.first else { return nil }
-    if scored.count > 1 && scored[1].diff == best.diff { return nil }
-    return best.wid
+    guard let bestDiff = scored.map({ $0.diff }).min() else { return [] }
+    return scored.filter { $0.diff == bestDiff }.map { $0.wid }
 }
 
-/// Finds the Chrome window that save would have attributed to `profileDir`, without activating anything.
-func locateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> ChromeWindowRef? {
-    guard let targetProfile = profiles.first(where: { $0.dir == profileDir }) else { return nil }
-
-    var best: (winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)? = nil
-    var bestScore = -1
-    for w in queryChromeWindowsWithIds() {
-        guard resolveChromeProfile(title: w.title, text: w.allText, profiles: profiles).dir == profileDir else { continue }
-        let score = scoreChromeProfile(title: w.title, allText: w.allText, profile: targetProfile)
-        if score > bestScore {
-            bestScore = score
-            best = w
+/// Attributes each titled Chrome window to the profile save would assign it, keeping the
+/// best-scoring window per profile. PWA windows have no title and are excluded.
+func buildChromeWindowRefs(profiles: [ChromeProfile]) -> [String: ChromeWindowRef] {
+    var best: [String: (win: ChromeASWindow, score: Int)] = [:]
+    for w in queryChromeWindowsWithIds() where !w.title.isEmpty {
+        let dir = resolveChromeProfile(title: w.title, text: w.allText, profiles: profiles).dir
+        guard let profile = profiles.first(where: { $0.dir == dir }) else { continue }
+        let score = scoreChromeProfile(title: w.title, allText: w.allText, profile: profile)
+        if score > (best[dir]?.score ?? -1) {
+            best[dir] = (w, score)
         }
     }
-    guard let win = best else { return nil }
 
     let rawWins = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-    return ChromeWindowRef(
-        asWinId: win.winId,
-        title: win.title,
-        x: win.x, y: win.y, w: win.w, h: win.h,
-        cgWid: matchChromeCgWindow(x: win.x, y: win.y, w: win.w, h: win.h, among: rawWins)
-    )
+    return best.mapValues { item in
+        let win = item.win
+        let closest = closestChromeCgWindows(x: win.x, y: win.y, w: win.w, h: win.h, among: rawWins)
+        return ChromeWindowRef(
+            asWinId: win.winId,
+            title: win.title,
+            x: win.x, y: win.y, w: win.w, h: win.h,
+            cgWid: closest.count == 1 ? closest[0] : nil,
+            cgCandidates: closest.count > 1 ? closest : []
+        )
+    }
+}
+
+// Window IDs, titles and profile attribution do not change while a restore runs, so one query serves the whole run.
+var chromeWindowRefCache: [String: ChromeWindowRef]? = nil
+
+func locateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> ChromeWindowRef? {
+    if chromeWindowRefCache == nil {
+        chromeWindowRefCache = buildChromeWindowRefs(profiles: profiles)
+    }
+    return chromeWindowRefCache?[profileDir]
 }
 
 /// Extracts the profile label Chrome appends to native window titles, e.g.
@@ -914,24 +888,150 @@ func matchChromeAXWindow(ref: ChromeWindowRef, profileName: String, candidates: 
     return titleMatches.count == 1 ? titleMatches[0] : nil
 }
 
+// MARK: - Waiting and window state
+
+/// Polls `condition` until it holds or `timeout` seconds pass.
+@discardableResult
+func waitUntil(timeout: Double, interval: Double = 0.05, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while true {
+        if condition() { return true }
+        if Date() >= deadline { return false }
+        usleep(useconds_t(interval * 1_000_000))
+    }
+}
+
+// AX reports the new fullscreen state and the new space exists before the space
+// transition animation finishes; starting the next window operation inside it is unreliable.
+let fullscreenTransitionSettle = 0.2
+
+func axFullScreen(_ w: AXUIElement) -> Bool? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &ref) == .success else { return nil }
+    return ref as? Bool
+}
+
+func axFrame(_ w: AXUIElement) -> CGRect? {
+    var pRef: CFTypeRef?
+    var sRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &pRef) == .success,
+          AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sRef) == .success,
+          let p = pRef, let s = sRef else { return nil }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    AXValueGetValue(p as! AXValue, .cgPoint, &pt)
+    AXValueGetValue(s as! AXValue, .cgSize, &sz)
+    return CGRect(origin: pt, size: sz)
+}
+
+@discardableResult
+func setAXFrame(_ w: AXUIElement, _ rect: CGRect) -> Bool {
+    var pt = rect.origin
+    var sz = rect.size
+    guard let axPos = AXValueCreate(.cgPoint, &pt), let axSize = AXValueCreate(.cgSize, &sz) else { return false }
+    // Resizing first can push the window off the target display, so position is applied on both sides of the resize.
+    let e1 = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, axPos)
+    let e2 = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, axSize)
+    let e3 = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, axPos)
+    return e1 == .success || e2 == .success || e3 == .success
+}
+
+func frameOrigin(_ w: AXUIElement, isNear target: CGPoint, tolerance: Double = 25.0) -> Bool {
+    guard let f = axFrame(w) else { return false }
+    return abs(f.origin.x - target.x) < tolerance && abs(f.origin.y - target.y) < tolerance
+}
+
+func waitForStableFrame(_ w: AXUIElement, timeout: Double) {
+    var last = axFrame(w)
+    var stableReads = 0
+    waitUntil(timeout: timeout) {
+        let cur = axFrame(w)
+        if cur == last { stableReads += 1 } else { stableReads = 0 }
+        last = cur
+        return stableReads >= 2
+    }
+}
+
+func displayRolesByUUID(displays: [String: DisplayGeom]) -> [String: String] {
+    var displayCount: UInt32 = 0
+    CGGetOnlineDisplayList(0, nil, &displayCount)
+    var dList = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+    CGGetOnlineDisplayList(displayCount, &dList, &displayCount)
+
+    var uuidToRole: [String: String] = [:]
+    for d in dList {
+        guard let uuidRef = CGDisplayCreateUUIDFromDisplayID(d)?.takeRetainedValue() else { continue }
+        let uuidStr = CFUUIDCreateString(nil, uuidRef) as String
+        let bounds = CGDisplayBounds(d)
+        if let role = findDisplayRole(x: bounds.origin.x, y: bounds.origin.y, w: bounds.width, h: bounds.height, displays: displays) {
+            uuidToRole[uuidStr] = role
+        }
+    }
+    return uuidToRole
+}
+
+func currentSpaceId(display dispId: String) -> UInt64? {
+    guard let spacesArr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] else { return nil }
+    for d in spacesArr where (d["Display Identifier"] as? String) == dispId {
+        return (d["Current Space"] as? [String: Any])?["id64"] as? UInt64
+    }
+    return nil
+}
+
+func switchToSpace(_ space: (dispId: String, spaceId: UInt64)) {
+    if currentSpaceId(display: space.dispId) == space.spaceId { return }
+    CGSManagedDisplaySetCurrentSpace(CGSMainConnectionID(), space.dispId as CFString, space.spaceId)
+    waitUntil(timeout: 1.0) { currentSpaceId(display: space.dispId) == space.spaceId }
+}
+
+// MARK: - Window acquisition
+
 func activateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> (win: AXUIElement?, winId: Int?) {
     guard let targetProfile = profiles.first(where: { $0.dir == profileDir }),
           let ref = locateChromeWindow(profileDir: profileDir, profiles: profiles) else {
         return (nil, nil)
     }
 
-    let cid = CGSMainConnectionID()
-    if let cgWid = ref.cgWid,
-       let spaceInfo = findSpaceForWindowOrCoords(wid: cgWid, x: ref.x + ref.w / 2.0, y: ref.y + ref.h / 2.0) {
-        CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
-        usleep(300_000)
-    }
-
     guard let chrome = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.google.Chrome" }) else {
         return (nil, ref.asWinId)
     }
-    chrome.activate()
+    let pid = chrome.processIdentifier
 
+    func matchVisible() -> AXUIElement? {
+        matchChromeAXWindow(ref: ref, profileName: targetProfile.name, candidates: collectAXWindows(pid: pid))
+    }
+
+    if let cgWid = ref.cgWid,
+       let spaceInfo = findSpaceForWindowOrCoords(wid: cgWid, x: ref.x + ref.w / 2.0, y: ref.y + ref.h / 2.0) {
+        switchToSpace(spaceInfo)
+    }
+    // A window on a visible space can be matched without raising it.
+    if let win = matchVisible() {
+        return (win, ref.asWinId)
+    }
+
+    // With tied bounds, show each tied window's space in turn and let the title decide.
+    for candidate in ref.cgCandidates {
+        guard let spaceInfo = findSpaceForWindowId(candidate) else { continue }
+        switchToSpace(spaceInfo)
+        var found: AXUIElement? = nil
+        waitUntil(timeout: 0.5) {
+            found = matchVisible()
+            return found != nil
+        }
+        if let win = found {
+            if let wid = getCGWindowId(for: win).map(Int.init) {
+                chromeWindowRefCache?[profileDir] = ChromeWindowRef(
+                    asWinId: ref.asWinId, title: ref.title,
+                    x: ref.x, y: ref.y, w: ref.w, h: ref.h,
+                    cgWid: wid, cgCandidates: []
+                )
+            }
+            return (win, ref.asWinId)
+        }
+    }
+
+    chrome.activate()
     let actScript = """
     tell application "Google Chrome"
         activate
@@ -948,99 +1048,233 @@ func activateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> (win
         _ = asObj.executeAndReturnError(&err)
     }
 
-    // AX only lists windows on spaces that are currently shown, and a space switch
-    // takes effect asynchronously, so the target can appear after a delay.
-    for _ in 0..<20 {
-        usleep(100_000)
-        let candidates = collectAXWindows(pid: chrome.processIdentifier)
-        if let win = matchChromeAXWindow(ref: ref, profileName: targetProfile.name, candidates: candidates) {
-            return (win, ref.asWinId)
-        }
+    // AX only lists windows on spaces that are currently shown, and raising a window
+    // on another space switches to it asynchronously.
+    var found: AXUIElement? = nil
+    waitUntil(timeout: 2.0) {
+        found = matchVisible()
+        return found != nil
     }
-    return (nil, ref.asWinId)
+    return (found, ref.asWinId)
 }
 
-func getDisplaysWithOutOfOrderSpaces(displays: [String: DisplayGeom], sortedEntries: [WindowEntry], running: [NSRunningApplication], chromeProfiles: [ChromeProfile]) -> Set<String> {
-    var outOfOrderDisplays = Set<String>()
-    let cid = CGSMainConnectionID()
-    guard let spacesArr = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] else { return outOfOrderDisplays }
+func acquireAppWindow(_ app: NSRunningApplication) -> AXUIElement? {
+    if let spaceInfo = findSpaceForPid(app.processIdentifier) {
+        switchToSpace(spaceInfo)
+    }
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
 
-    var displayCount: UInt32 = 0
-    CGGetOnlineDisplayList(0, nil, &displayCount)
-    var dList = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-    CGGetOnlineDisplayList(displayCount, &dList, &displayCount)
+    func lookup() -> AXUIElement? {
+        var mainRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+           let main = mainRef {
+            return (main as! AXUIElement)
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &winRef) == .success,
+           let wins = winRef as? [AXUIElement], !wins.isEmpty {
+            return findStandardWindow(in: wins) ?? wins.first
+        }
+        return nil
+    }
 
-    var uuidToRole: [String: String] = [:]
-    for d in dList {
-        guard let uuidRef = CGDisplayCreateUUIDFromDisplayID(d)?.takeRetainedValue() else { continue }
-        let uuidStr = CFUUIDCreateString(nil, uuidRef) as String
-        let bounds = CGDisplayBounds(d)
-        if let role = findDisplayRole(x: bounds.origin.x, y: bounds.origin.y, w: bounds.width, h: bounds.height, displays: displays) {
-            uuidToRole[uuidStr] = role
+    if let w = lookup() { return w }
+    app.activate()
+    var found: AXUIElement? = nil
+    waitUntil(timeout: 0.8) {
+        found = lookup()
+        return found != nil
+    }
+    return found
+}
+
+/// Finds the AX element for a window ID again; exiting fullscreen can invalidate the old element.
+func refreshAXWindow(pid: pid_t, cgWid: Int?, fallback: AXUIElement) -> AXUIElement {
+    guard let wid = cgWid else { return fallback }
+    var found: AXUIElement? = nil
+    waitUntil(timeout: 1.0) {
+        found = collectAXWindows(pid: pid).first { getCGWindowId(for: $0).map(Int.init) == wid }
+        return found != nil
+    }
+    return found ?? fallback
+}
+
+// MARK: - Fullscreen transitions
+
+func exitFullScreen(_ win: AXUIElement, pid: pid_t, cgWid: Int?) -> AXUIElement {
+    AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+    waitUntil(timeout: 3.0) {
+        axFullScreen(win) != true && (cgWid.map { findSpaceForWindowId($0) == nil } ?? true)
+    }
+    let live = refreshAXWindow(pid: pid, cgWid: cgWid, fallback: win)
+    waitForStableFrame(live, timeout: 1.5)
+    usleep(useconds_t(fullscreenTransitionSettle * 1_000_000))
+    return live
+}
+
+func enterFullScreen(_ win: AXUIElement, cgWid: Int?) {
+    AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanTrue)
+    waitUntil(timeout: 3.0) {
+        axFullScreen(win) == true && (cgWid.map { findSpaceForWindowId($0) != nil } ?? true)
+    }
+    waitForStableFrame(win, timeout: 1.5)
+    usleep(useconds_t(fullscreenTransitionSettle * 1_000_000))
+}
+
+/// Moves a window with AX and falls back to AppleScript only when AX does not land it,
+/// which happens for some Chrome and iTerm2 windows moved across displays.
+func moveWindow(_ win: AXUIElement, to rect: CGRect, entry: WindowEntry, chromeASWinId: Int?) {
+    setAXFrame(win, rect)
+    if waitUntil(timeout: 0.5, { frameOrigin(win, isNear: rect.origin) }) {
+        return
+    }
+
+    let bounds = "{\(Int(rect.minX)), \(Int(rect.minY)), \(Int(rect.maxX)), \(Int(rect.maxY))}"
+    let script: String
+    if entry.type == "chrome_profile", let wid = chromeASWinId {
+        script = """
+        tell application "Google Chrome"
+            repeat with w in windows
+                if (id of w) is \(wid) then
+                    set bounds of w to \(bounds)
+                    exit repeat
+                end if
+            end repeat
+        end tell
+        """
+    } else if entry.bundle_id == "com.googlecode.iterm2" {
+        script = """
+        tell application "iTerm2"
+            try
+                set bounds of current window to \(bounds)
+            end try
+        end tell
+        """
+    } else {
+        return
+    }
+    if let asObj = NSAppleScript(source: script) {
+        var err: NSDictionary?
+        _ = asObj.executeAndReturnError(&err)
+    }
+    waitUntil(timeout: 0.5) { frameOrigin(win, isNear: rect.origin) }
+}
+
+// MARK: - Placement checks
+
+func targetRect(for entry: WindowEntry, on geom: DisplayGeom) -> CGRect {
+    if entry.fullscreen {
+        // A windowed frame on the target display; fullscreen then claims that display.
+        return CGRect(x: geom.x + 100.0, y: geom.y + 100.0, width: min(1400.0, geom.w * 0.8), height: min(900.0, geom.h * 0.8))
+    }
+    return CGRect(x: geom.x + entry.rel_x * geom.w, y: geom.y + entry.rel_y * geom.h, width: entry.rel_w * geom.w, height: entry.rel_h * geom.h)
+}
+
+/// Checks placement from WindowServer state alone, so placed windows are skipped without switching spaces or activating apps.
+func isAlreadyPlaced(entry: WindowEntry, pid: pid_t, chromeCgWid: Int?, geom: DisplayGeom, uuidToRole: [String: String]) -> Bool {
+    if entry.type == "chrome_profile" && chromeCgWid == nil { return false }
+    guard let spacesArr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] else { return false }
+
+    var fullscreenWids = Set<Int>()
+    var fullscreenOnTarget = false
+    for d in spacesArr {
+        let role = (d["Display Identifier"] as? String).flatMap { uuidToRole[$0] }
+        for sp in (d["Spaces"] as? [[String: Any]] ?? []) where (sp["type"] as? Int) == 4 {
+            let fsWid = sp["fs_wid"] as? Int ?? 0
+            fullscreenWids.insert(fsWid)
+            let isThisWindow = chromeCgWid.map { $0 == fsWid } ?? ((sp["pid"] as? pid_t) == pid)
+            if isThisWindow && role == entry.display_role {
+                fullscreenOnTarget = true
+            }
         }
     }
+
+    if entry.fullscreen {
+        return fullscreenOnTarget
+    }
+
+    let target = targetRect(for: entry, on: geom)
+    let rawWins = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    for rw in rawWins {
+        guard (rw[kCGWindowLayer as String] as? Int) == 0,
+              let wid = rw[kCGWindowNumber as String] as? Int,
+              let b = rw[kCGWindowBounds as String] as? [String: Any],
+              let x = b["X"] as? Double, let y = b["Y"] as? Double,
+              let w = b["Width"] as? Double, let h = b["Height"] as? Double,
+              w >= 250, h >= 150 else { continue }
+        if let cg = chromeCgWid {
+            guard wid == cg else { continue }
+        } else {
+            guard (rw[kCGWindowOwnerPID as String] as? pid_t) == pid else { continue }
+        }
+        if !fullscreenWids.contains(wid) && abs(x - target.minX) < 25 && abs(y - target.minY) < 25 {
+            return true
+        }
+    }
+    return false
+}
+
+/// Fullscreen spaces are appended after the last space of their display, so the saved order
+/// holds for the longest correctly ordered prefix; every fullscreen window after the first
+/// out-of-place one has to leave fullscreen and re-enter in order. Entries without a
+/// fullscreen space are ignored here: an app with no open window would otherwise force
+/// the windows after it to cycle on every run.
+func fullscreenEntriesToCycle(displays: [String: DisplayGeom], sortedEntries: [WindowEntry], running: [NSRunningApplication], chromeProfiles: [ChromeProfile]) -> Set<Int> {
+    var toCycle = Set<Int>()
+    guard let spacesArr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] else { return toCycle }
+    let uuidToRole = displayRolesByUUID(displays: displays)
 
     var roleToSpaces: [String: [(wid: Int, pid: pid_t, spaceIdx: Int)]] = [:]
     for d in spacesArr {
         guard let dispId = d["Display Identifier"] as? String,
               let role = uuidToRole[dispId],
               let sps = d["Spaces"] as? [[String: Any]] else { continue }
-        var list: [(wid: Int, pid: pid_t, spaceIdx: Int)] = []
-        for (idx, sp) in sps.enumerated() {
-            if (sp["type"] as? Int) == 4 {
-                let wid = sp["fs_wid"] as? Int ?? 0
-                let pid = sp["pid"] as? pid_t ?? 0
-                list.append((wid: wid, pid: pid, spaceIdx: idx))
-            }
+        roleToSpaces[role] = sps.enumerated().compactMap { idx, sp in
+            guard (sp["type"] as? Int) == 4 else { return nil }
+            return (wid: sp["fs_wid"] as? Int ?? 0, pid: sp["pid"] as? pid_t ?? 0, spaceIdx: idx)
         }
-        roleToSpaces[role] = list
     }
 
-    let grouped = Dictionary(grouping: sortedEntries.filter { $0.fullscreen }, by: { $0.display_role })
-
-    for (role, roleEntries) in grouped {
-        guard roleEntries.count > 1, let curSpaces = roleToSpaces[role], !curSpaces.isEmpty else { continue }
-        var foundIndices: [Int] = []
-        var allFound = true
-
-        for entry in roleEntries {
-            var matchedIdx: Int? = nil
+    let roles = Set(sortedEntries.filter { $0.fullscreen }.map { $0.display_role })
+    for role in roles {
+        let curSpaces = roleToSpaces[role] ?? []
+        var lastIdx = -1
+        var ordered = true
+        for (i, entry) in sortedEntries.enumerated() where entry.display_role == role && entry.fullscreen {
+            let spaceIdx: Int?
             if entry.type == "chrome_profile" {
                 // Every Chrome profile window shares one pid, so only the window ID identifies its space.
-                if let cgWid = locateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)?.cgWid {
-                    matchedIdx = curSpaces.first(where: { $0.wid == cgWid })?.spaceIdx
-                }
+                let cgWid = locateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)?.cgWid
+                spaceIdx = cgWid.flatMap { wid in curSpaces.first(where: { $0.wid == wid })?.spaceIdx }
             } else {
-                let candidateApps: [NSRunningApplication]
-                if entry.type == "pwa" {
-                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
-                } else {
-                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
-                }
-                let pid = candidateApps.first?.processIdentifier ?? 0
-                matchedIdx = curSpaces.first(where: { $0.pid == pid })?.spaceIdx
+                let pid = runningApp(for: entry, in: running)?.processIdentifier ?? 0
+                spaceIdx = curSpaces.first(where: { $0.pid == pid })?.spaceIdx
             }
 
-            if let idx = matchedIdx {
-                foundIndices.append(idx)
-            } else {
-                allFound = false
-                break
+            guard let s = spaceIdx else { continue }
+            if ordered && s > lastIdx {
+                lastIdx = s
+                continue
             }
-        }
-
-        if allFound && foundIndices.count == roleEntries.count {
-            for i in 0..<(foundIndices.count - 1) {
-                if foundIndices[i] > foundIndices[i + 1] {
-                    outOfOrderDisplays.insert(role)
-                    break
-                }
-            }
+            ordered = false
+            toCycle.insert(i)
         }
     }
-
-    return outOfOrderDisplays
+    return toCycle
 }
+
+func runningApp(for entry: WindowEntry, in running: [NSRunningApplication]) -> NSRunningApplication? {
+    switch entry.type {
+    case "chrome_profile":
+        return running.first { $0.bundleIdentifier == "com.google.Chrome" }
+    case "pwa":
+        return running.first { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
+    default:
+        return running.first { $0.bundleIdentifier == entry.bundle_id }
+    }
+}
+
+// MARK: - Restore
 
 func restoreApps(displaysPath: String, inputPath: String) {
     if !checkAccessibility(prompt: true) {
@@ -1059,6 +1293,7 @@ func restoreApps(displaysPath: String, inputPath: String) {
 
     let running = NSWorkspace.shared.runningApplications
     let chromeProfiles = loadChromeProfiles()
+    let uuidToRole = displayRolesByUUID(displays: displays)
 
     var sortedEntries = entries
     sortedEntries.sort {
@@ -1079,326 +1314,70 @@ func restoreApps(displaysPath: String, inputPath: String) {
         return $0.app_name < $1.app_name
     }
 
-    let outOfOrderDisplays = getDisplaysWithOutOfOrderSpaces(displays: displays, sortedEntries: sortedEntries, running: running, chromeProfiles: chromeProfiles)
-    if !outOfOrderDisplays.isEmpty {
-        for role in outOfOrderDisplays {
-            let roleEntries = sortedEntries.filter { $0.display_role == role && $0.fullscreen }
-            for entry in roleEntries {
-                let targetWin: AXUIElement?
-                if entry.type == "chrome_profile" {
-                    targetWin = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles).win
-                } else {
-                    let candidateApps: [NSRunningApplication]
-                    if entry.type == "pwa" {
-                        candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
-                    } else {
-                        candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
-                    }
-                    guard let targetApp = candidateApps.first else { continue }
-                    if let spaceInfo = findSpaceForPid(targetApp.processIdentifier) {
-                        let cid = CGSMainConnectionID()
-                        CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
-                        usleep(150_000)
-                    }
-                    let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-                    var wRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &wRef) != .success || wRef == nil {
-                        var wsRef: CFTypeRef?
-                        AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wsRef)
-                        wRef = (wsRef as? [AXUIElement])?.first
-                    }
-                    targetWin = wRef as! AXUIElement?
-                }
-                if let w = targetWin {
-                    var fullRef: CFTypeRef?
-                    AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &fullRef)
-                    if (fullRef as? Bool) == true {
-                        AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
-                        for _ in 0..<15 {
-                            usleep(100_000)
-                            var checkFs: CFTypeRef?
-                            AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &checkFs)
-                            if (checkFs as? Bool) == false { break }
-                        }
-                    }
-                }
-            }
+    func acquireWindow(_ entry: WindowEntry, app: NSRunningApplication) -> (win: AXUIElement?, chromeASWinId: Int?) {
+        if entry.type == "chrome_profile" {
+            let res = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)
+            return (res.win, res.winId)
         }
-        usleep(400_000)
+        return (acquireAppWindow(app), nil)
     }
 
-    for entry in sortedEntries {
+    let toCycle = fullscreenEntriesToCycle(displays: displays, sortedEntries: sortedEntries, running: running, chromeProfiles: chromeProfiles)
+    for i in toCycle.sorted() {
+        let entry = sortedEntries[i]
+        guard let app = runningApp(for: entry, in: running),
+              let win = acquireWindow(entry, app: app).win,
+              axFullScreen(win) == true else { continue }
+        let cgWid = getCGWindowId(for: win).map(Int.init)
+        _ = exitFullScreen(win, pid: app.processIdentifier, cgWid: cgWid)
+    }
+
+    for (i, entry) in sortedEntries.enumerated() {
         guard let geom = displays[entry.display_role] else {
             printErr("Warning: display role '\(entry.display_role)' not found for \(entry.app_name)")
             continue
         }
-
-        let candidateApps: [NSRunningApplication]
-        if entry.type == "chrome_profile" {
-            candidateApps = running.filter { $0.bundleIdentifier == "com.google.Chrome" }
-        } else if entry.type == "pwa" {
-            candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
-        } else {
-            candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
+        guard let targetApp = runningApp(for: entry, in: running) else {
+            printErr("Warning: \(entryLabel(entry)) is not running; skipped")
+            continue
         }
 
-        guard let targetApp = candidateApps.first else { continue }
-
-        var targetWin: AXUIElement? = nil
-        var targetWinId: Int? = nil
-        if entry.type == "chrome_profile" {
-            let res = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)
-            targetWin = res.win
-            targetWinId = res.winId
-        } else {
-            let cid = CGSMainConnectionID()
-            if let spaceInfo = findSpaceForPid(targetApp.processIdentifier) {
-                CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
-                usleep(250_000)
-            }
-            let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-            var windows: [AXUIElement] = []
-
-            // Check main and focused window first (avoids activating/space-jumping if already active)
-            var mainRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-               let main = mainRef {
-                windows = [main as! AXUIElement]
-            } else {
-                var winRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &winRef) == .success,
-                   let wins = winRef as? [AXUIElement], !wins.isEmpty {
-                    windows = wins
-                }
-            }
-
-            // If still no window found, activate app and retry
-            if windows.isEmpty {
-                targetApp.activate()
-                for _ in 0..<8 {
-                    usleep(100_000)
-                    var mRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mRef) == .success,
-                       let m = mRef {
-                        windows = [m as! AXUIElement]
-                        break
-                    }
-                    var wRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wRef) == .success,
-                       let wins = wRef as? [AXUIElement], !wins.isEmpty {
-                        windows = wins
-                        break
-                    }
-                }
-            }
-
-            guard !windows.isEmpty else { continue }
-            targetWin = findStandardWindow(in: windows) ?? windows.first
+        let chromeCgWid = entry.type == "chrome_profile"
+            ? locateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)?.cgWid
+            : nil
+        if !toCycle.contains(i) && isAlreadyPlaced(entry: entry, pid: targetApp.processIdentifier, chromeCgWid: chromeCgWid, geom: geom, uuidToRole: uuidToRole) {
+            continue
         }
 
-        guard let win = targetWin else {
+        let acquired = acquireWindow(entry, app: targetApp)
+        guard let win = acquired.win else {
             printErr("Warning: could not identify the window for \(entryLabel(entry)); left it where it is")
             continue
         }
 
-        var fullRef: CFTypeRef?
-        var posRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fullRef)
-        AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef)
-        let isFs = (fullRef as? Bool) ?? false
-        var curPos = CGPoint.zero
-        if let p = posRef { AXValueGetValue(p as! AXValue, .cgPoint, &curPos) }
-
+        let cgWid = chromeCgWid ?? getCGWindowId(for: win).map(Int.init)
+        let isFs = axFullScreen(win) ?? false
+        let curPos = axFrame(win)?.origin ?? .zero
         let onDisplay = curPos.x >= (geom.x - 50.0) && curPos.x < (geom.x + geom.w) &&
                         curPos.y >= (geom.y - 50.0) && curPos.y < (geom.y + geom.h)
+        let rect = targetRect(for: entry, on: geom)
 
         if entry.fullscreen {
-            if isFs && onDisplay && !outOfOrderDisplays.contains(entry.display_role) {
+            if isFs && onDisplay && !toCycle.contains(i) {
                 continue
             }
+        } else if !isFs && onDisplay && abs(curPos.x - rect.minX) < 25 && abs(curPos.y - rect.minY) < 25 {
+            continue
+        }
 
-            targetApp.activate()
-
-            var liveWin = win
-            if isFs {
-                let falseVal: CFBoolean = kCFBooleanFalse
-                AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, falseVal)
-                for _ in 0..<20 {
-                    usleep(100_000)
-                    var checkFs: CFTypeRef?
-                    AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &checkFs)
-                    if (checkFs as? Bool) == false { break }
-                }
-                usleep(400_000)
-
-                // Refresh window element after exiting fullscreen
-                if entry.type == "chrome_profile" {
-                    let res = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)
-                    if let rw = res.win { liveWin = rw }
-                } else {
-                    let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-                    for _ in 0..<10 {
-                        var mRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mRef) == .success, let m = mRef {
-                            liveWin = (m as! AXUIElement)
-                            break
-                        }
-                        var fRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &fRef) == .success, let f = fRef {
-                            liveWin = (f as! AXUIElement)
-                            break
-                        }
-                        var wRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wRef) == .success, let ws = wRef as? [AXUIElement], let first = ws.first {
-                            liveWin = first
-                            break
-                        }
-                        usleep(100_000)
-                    }
-                }
-            }
-
-            var reasonableSize = CGSize(width: min(1400.0, geom.w * 0.8), height: min(900.0, geom.h * 0.8))
-            if let axSz = AXValueCreate(.cgSize, &reasonableSize) {
-                _ = AXUIElementSetAttributeValue(liveWin, kAXSizeAttribute as CFString, axSz)
-            }
-
-            var targetPt = CGPoint(x: geom.x + 200.0, y: geom.y + 200.0)
-            if let axPos = AXValueCreate(.cgPoint, &targetPt) {
-                for _ in 0..<10 {
-                    let err = AXUIElementSetAttributeValue(liveWin, kAXPositionAttribute as CFString, axPos)
-                    if err == .success { break }
-                    usleep(100_000)
-                }
-            }
-
-            if entry.type == "chrome_profile", let wid = targetWinId {
-                let moveScript = """
-                tell application "Google Chrome"
-                    repeat with w in windows
-                        if (id of w) is \(wid) then
-                            set bounds of w to {\(Int(geom.x) + 100), \(Int(geom.y) + 100), \(Int(geom.x) + 1200), \(Int(geom.y) + 900)}
-                            exit repeat
-                        end if
-                    end repeat
-                end tell
-                """
-                if let asObj = NSAppleScript(source: moveScript) {
-                    var err: NSDictionary?
-                    _ = asObj.executeAndReturnError(&err)
-                }
-            } else if entry.bundle_id == "com.googlecode.iterm2" {
-                let moveScript = """
-                tell application "iTerm2"
-                    try
-                        set bounds of current window to {\(Int(geom.x) + 100), \(Int(geom.y) + 100), \(Int(geom.x) + 1200), \(Int(geom.y) + 900)}
-                    end try
-                end tell
-                """
-                if let asObj = NSAppleScript(source: moveScript) {
-                    var err: NSDictionary?
-                    _ = asObj.executeAndReturnError(&err)
-                }
-            }
-
-            usleep(350_000)
-
-            let trueVal: CFBoolean = kCFBooleanTrue
-            AXUIElementSetAttributeValue(liveWin, "AXFullScreen" as CFString, trueVal)
-            for _ in 0..<20 {
-                usleep(100_000)
-                var checkFs: CFTypeRef?
-                AXUIElementCopyAttributeValue(liveWin, "AXFullScreen" as CFString, &checkFs)
-                if (checkFs as? Bool) == true { break }
-            }
-            usleep(300_000)
-        } else {
-            let targetX = geom.x + (entry.rel_x * geom.w)
-            let targetY = geom.y + (entry.rel_y * geom.h)
-            let targetW = entry.rel_w * geom.w
-            let targetH = entry.rel_h * geom.h
-
-            let alreadyThere = !isFs && onDisplay &&
-                abs(curPos.x - targetX) < 25 && abs(curPos.y - targetY) < 25
-            if alreadyThere {
-                continue
-            }
-
-            targetApp.activate()
-
-            var liveWin = win
-            if isFs {
-                let falseVal: CFBoolean = kCFBooleanFalse
-                AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, falseVal)
-                for _ in 0..<20 {
-                    usleep(100_000)
-                    var checkFs: CFTypeRef?
-                    AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &checkFs)
-                    if (checkFs as? Bool) == false { break }
-                }
-                usleep(400_000)
-
-                // Refresh window element after exiting fullscreen
-                if entry.type == "chrome_profile" {
-                    let res = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)
-                    if let rw = res.win { liveWin = rw }
-                } else {
-                    let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-                    for _ in 0..<10 {
-                        var mRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mRef) == .success, let m = mRef {
-                            liveWin = (m as! AXUIElement)
-                            break
-                        }
-                        var fRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &fRef) == .success, let f = fRef {
-                            liveWin = (f as! AXUIElement)
-                            break
-                        }
-                        var wRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wRef) == .success, let ws = wRef as? [AXUIElement], let first = ws.first {
-                            liveWin = first
-                            break
-                        }
-                        usleep(100_000)
-                    }
-                }
-            }
-
-            var pt = CGPoint(x: targetX, y: targetY)
-            var sz = CGSize(width: targetW, height: targetH)
-
-            if let axPos = AXValueCreate(.cgPoint, &pt) {
-                for _ in 0..<10 {
-                    let err = AXUIElementSetAttributeValue(liveWin, kAXPositionAttribute as CFString, axPos)
-                    if err == .success { break }
-                    usleep(100_000)
-                }
-            }
-            if let axSize = AXValueCreate(.cgSize, &sz) {
-                _ = AXUIElementSetAttributeValue(liveWin, kAXSizeAttribute as CFString, axSize)
-            }
-            if let axPos = AXValueCreate(.cgPoint, &pt) {
-                _ = AXUIElementSetAttributeValue(liveWin, kAXPositionAttribute as CFString, axPos)
-            }
-
-            if entry.type == "chrome_profile", let wid = targetWinId {
-                let moveScript = """
-                tell application "Google Chrome"
-                    repeat with w in windows
-                        if (id of w) is \(wid) then
-                            set bounds of w to {\(Int(targetX)), \(Int(targetY)), \(Int(targetX + targetW)), \(Int(targetY + targetH))}
-                            exit repeat
-                        end if
-                    end repeat
-                end tell
-                """
-                if let asObj = NSAppleScript(source: moveScript) {
-                    var err: NSDictionary?
-                    _ = asObj.executeAndReturnError(&err)
-                }
-            }
-            usleep(200_000)
+        targetApp.activate()
+        var liveWin = win
+        if isFs {
+            liveWin = exitFullScreen(win, pid: targetApp.processIdentifier, cgWid: cgWid)
+        }
+        moveWindow(liveWin, to: rect, entry: entry, chromeASWinId: acquired.chromeASWinId)
+        if entry.fullscreen {
+            enterFullScreen(liveWin, cgWid: cgWid)
         }
     }
 
