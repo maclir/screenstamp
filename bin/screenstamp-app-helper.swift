@@ -28,6 +28,22 @@ struct WindowEntry: Codable {
     let rel_h: Double
 }
 
+typealias AXUIElementGetWindowFunc = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+private let axGetWindowFunc: AXUIElementGetWindowFunc? = {
+    guard let handle = dlopen(nil, RTLD_NOW),
+          let sym = dlsym(handle, "_AXUIElementGetWindow") else { return nil }
+    return unsafeBitCast(sym, to: AXUIElementGetWindowFunc.self)
+}()
+
+func getCGWindowId(for element: AXUIElement) -> CGWindowID? {
+    guard let fn = axGetWindowFunc else { return nil }
+    var wid: CGWindowID = 0
+    let err = fn(element, &wid)
+    return err == .success ? wid : nil
+}
+
+typealias ChromeProfile = (dir: String, name: String, matches: [String])
+
 // MARK: - Permissions Helper
 
 func checkAccessibility(prompt: Bool = false) -> Bool {
@@ -59,8 +75,8 @@ func parseDisplays(from path: String) -> [String: DisplayGeom] {
     return displays
 }
 
-func loadChromeProfiles() -> [(dir: String, name: String, matches: [String])] {
-    var rawProfiles: [(dir: String, name: String, matches: [String])] = []
+func loadChromeProfiles() -> [ChromeProfile] {
+    var rawProfiles: [ChromeProfile] = []
     let localStatePath = ("~/Library/Application Support/Google/Chrome/Local State" as NSString).expandingTildeInPath
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -107,7 +123,7 @@ func loadChromeProfiles() -> [(dir: String, name: String, matches: [String])] {
         }
     }
 
-    var filteredProfiles: [(dir: String, name: String, matches: [String])] = []
+    var filteredProfiles: [ChromeProfile] = []
     for p in rawProfiles {
         var uniqueMatches: [String] = []
         for m in p.matches {
@@ -121,7 +137,7 @@ func loadChromeProfiles() -> [(dir: String, name: String, matches: [String])] {
     return filteredProfiles
 }
 
-func scoreChromeProfile(title: String, allText: String, profile: (dir: String, name: String, matches: [String])) -> Int {
+func scoreChromeProfile(title: String, allText: String, profile: ChromeProfile) -> Int {
     let lowerTitle = title.lowercased()
     let lowerText = allText.lowercased()
     var score = 0
@@ -140,7 +156,7 @@ func scoreChromeProfile(title: String, allText: String, profile: (dir: String, n
     return score
 }
 
-func resolveChromeProfile(title: String, text: String, profiles: [(dir: String, name: String, matches: [String])]) -> (dir: String, name: String) {
+func resolveChromeProfile(title: String, text: String, profiles: [ChromeProfile]) -> (dir: String, name: String) {
     var bestMatch: (dir: String, name: String)? = nil
     var bestScore = 0
 
@@ -431,6 +447,15 @@ func querySpacesInfo(displays: [String: DisplayGeom]) -> SpacesInfo {
     return info
 }
 
+func entryLabel(_ entry: WindowEntry) -> String {
+    if entry.type == "chrome_profile" {
+        return "Google Chrome (\(entry.profile_name ?? entry.profile_dir ?? ""))"
+    } else if entry.type == "pwa" {
+        return "\(entry.app_name) (PWA)"
+    }
+    return entry.app_name
+}
+
 func printAppSummary(entries: [WindowEntry], action: String) {
     guard !entries.isEmpty else {
         print("\(action) 0 app placement(s).")
@@ -442,15 +467,7 @@ func printAppSummary(entries: [WindowEntry], action: String) {
     var maxNameLen = 0
 
     for entry in entries {
-        let nameStr: String
-        if entry.type == "chrome_profile" {
-            let pName = entry.profile_name ?? entry.profile_dir ?? ""
-            nameStr = "Google Chrome (\(pName))"
-        } else if entry.type == "pwa" {
-            nameStr = "\(entry.app_name) (PWA)"
-        } else {
-            nameStr = entry.app_name
-        }
+        let nameStr = entryLabel(entry)
 
         let rolePadded = entry.display_role.padding(toLength: 10, withPad: " ", startingAt: 0)
         let targetStr: String
@@ -639,18 +656,7 @@ func saveApps(displaysPath: String, outputPath: String) {
         if seenChromeProfiles.contains(matchedDir) { continue }
         seenChromeProfiles.insert(matchedDir)
 
-        var chromeWid: Int? = nil
-        for rw in rawWins {
-            guard (rw[kCGWindowOwnerName as String] as? String) == "Google Chrome",
-                  let b = rw[kCGWindowBounds as String] as? [String: Any],
-                  let rx = b["X"] as? Double,
-                  let ry = b["Y"] as? Double,
-                  let rwId = rw[kCGWindowNumber as String] as? Int else { continue }
-            if abs(rx - cw.x) < 50 && abs(ry - cw.y) < 50 {
-                chromeWid = rwId
-                break
-            }
-        }
+        let chromeWid = matchChromeCgWindow(x: cw.x, y: cw.y, w: cw.w, h: cw.h, among: sortedWins)
         let chromeRelSpace: Int = isFs ? (chromeWid.flatMap { spacesInfo.widToRelSpace[$0] } ?? spacesInfo.roleAndPidToRelSpace["\(role):\(chromePid)"] ?? 1) : 0
 
         let relX = max(0.0, min(1.0, (cw.x - geom.x) / geom.w))
@@ -750,7 +756,21 @@ func launchMissingApps(entries: [WindowEntry]) {
     }
 }
 
-func activateChromeWindow(profileDir: String, profiles: [(dir: String, name: String, matches: [String])]) -> (win: AXUIElement?, winId: Int?) {
+struct ChromeWindowRef {
+    let asWinId: Int
+    let title: String
+    let x: Double
+    let y: Double
+    let w: Double
+    let h: Double
+    let cgWid: Int?
+}
+
+// AppleScript window bounds and CGWindowList bounds come from the same frame, so
+// a real match is exact; anything looser can be a different window.
+let chromeCgBoundsTolerance = 20.0
+
+func queryChromeWindowsWithIds() -> [(winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)] {
     let script = """
     tell application "Google Chrome"
         set out to ""
@@ -764,75 +784,159 @@ func activateChromeWindow(profileDir: String, profiles: [(dir: String, name: Str
                     set allTabs to allTabs & (URL of t) & " " & (title of t) & " "
                 end repeat
             end try
-            set out to out & winId & "<#COL#>" & n & "<#COL#>" & allTabs & "<#COL#>" & (item 1 of b) & "," & (item 2 of b) & "<#ROW#>"
+            set out to out & winId & "<#COL#>" & n & "<#COL#>" & allTabs & "<#COL#>" & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "<#ROW#>"
         end repeat
         return out
     end tell
     """
 
-    var parsedWindows: [(winId: Int, title: String, allText: String, x: Double, y: Double)] = []
-    if let asObj = NSAppleScript(source: script) {
-        var err: NSDictionary?
-        if let outStr = asObj.executeAndReturnError(&err).stringValue {
-            for row in outStr.components(separatedBy: "<#ROW#>") {
-                let cols = row.components(separatedBy: "<#COL#>")
-                if cols.count >= 4, let wid = Int(cols[0]) {
-                    let coords = cols[3].split(separator: ",").compactMap { Double($0) }
-                    let wx = coords.count >= 1 ? coords[0] : 0.0
-                    let wy = coords.count >= 2 ? coords[1] : 0.0
-                    parsedWindows.append((winId: wid, title: cols[1], allText: cols[2], x: wx, y: wy))
-                }
-            }
+    var parsed: [(winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)] = []
+    guard let asObj = NSAppleScript(source: script) else { return parsed }
+    var err: NSDictionary?
+    guard let outStr = asObj.executeAndReturnError(&err).stringValue else { return parsed }
+    for row in outStr.components(separatedBy: "<#ROW#>") {
+        let cols = row.components(separatedBy: "<#COL#>")
+        guard cols.count >= 4, let wid = Int(cols[0]) else { continue }
+        let coords = cols[3].split(separator: ",").compactMap { Double($0) }
+        guard coords.count == 4 else { continue }
+        parsed.append((
+            winId: wid,
+            title: cols[1],
+            allText: cols[2],
+            x: coords[0],
+            y: coords[1],
+            w: coords[2] - coords[0],
+            h: coords[3] - coords[1]
+        ))
+    }
+    return parsed
+}
+
+/// Returns the CGWindowID closest to the given bounds, or nil when nothing is within tolerance
+/// or the closest distance is shared by several windows.
+func matchChromeCgWindow(x: Double, y: Double, w: Double, h: Double, among rawWins: [[String: Any]]) -> Int? {
+    var scored: [(wid: Int, diff: Double)] = []
+    for rw in rawWins {
+        guard (rw[kCGWindowOwnerName as String] as? String) == "Google Chrome",
+              (rw[kCGWindowLayer as String] as? Int) == 0,
+              let b = rw[kCGWindowBounds as String] as? [String: Any],
+              let rx = b["X"] as? Double, let ry = b["Y"] as? Double,
+              let rw2 = b["Width"] as? Double, let rh = b["Height"] as? Double,
+              let wid = rw[kCGWindowNumber as String] as? Int else { continue }
+        let diff = abs(rx - x) + abs(ry - y) + abs(rw2 - w) + abs(rh - h)
+        if diff <= chromeCgBoundsTolerance {
+            scored.append((wid, diff))
         }
     }
+    scored.sort { $0.diff < $1.diff }
+    guard let best = scored.first else { return nil }
+    if scored.count > 1 && scored[1].diff == best.diff { return nil }
+    return best.wid
+}
 
-    guard let targetProfile = profiles.first(where: { $0.dir == profileDir }) else {
-        return (nil, nil)
-    }
+/// Finds the Chrome window that save would have attributed to `profileDir`, without activating anything.
+func locateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> ChromeWindowRef? {
+    guard let targetProfile = profiles.first(where: { $0.dir == profileDir }) else { return nil }
 
-    var bestWin: (winId: Int, title: String, allText: String, x: Double, y: Double)? = nil
+    var best: (winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)? = nil
     var bestScore = -1
-
-    for w in parsedWindows {
+    for w in queryChromeWindowsWithIds() {
+        guard resolveChromeProfile(title: w.title, text: w.allText, profiles: profiles).dir == profileDir else { continue }
         let score = scoreChromeProfile(title: w.title, allText: w.allText, profile: targetProfile)
         if score > bestScore {
             bestScore = score
-            bestWin = w
+            best = w
+        }
+    }
+    guard let win = best else { return nil }
+
+    let rawWins = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return ChromeWindowRef(
+        asWinId: win.winId,
+        title: win.title,
+        x: win.x, y: win.y, w: win.w, h: win.h,
+        cgWid: matchChromeCgWindow(x: win.x, y: win.y, w: win.w, h: win.h, among: rawWins)
+    )
+}
+
+/// Extracts the profile label Chrome appends to native window titles, e.g.
+/// "Page - Google Chrome – Alireza (Spotify)" -> "spotify", "Page - Google Chrome – Alireza" -> "alireza".
+func chromeProfileLabel(fromAXTitle title: String) -> String? {
+    guard let range = title.range(of: "Google Chrome", options: .backwards) else { return nil }
+    let suffix = title[range.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " -–—"))
+    guard !suffix.isEmpty else { return nil }
+    if suffix.hasSuffix(")"), let open = suffix.range(of: "(", options: .backwards) {
+        let inner = suffix[open.upperBound..<suffix.index(before: suffix.endIndex)]
+        return inner.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+    return suffix.lowercased()
+}
+
+func collectAXWindows(pid: pid_t) -> [AXUIElement] {
+    let axApp = AXUIElementCreateApplication(pid)
+    var result: [AXUIElement] = []
+    var seen = Set<CFHashCode>()
+    func add(_ el: AXUIElement) {
+        let h = CFHash(el)
+        if seen.insert(h).inserted { result.append(el) }
+    }
+    var winsRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+       let wins = winsRef as? [AXUIElement] {
+        wins.forEach { add($0) }
+    }
+    for attr in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        var ref: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, attr as CFString, &ref) == .success, let r = ref {
+            add(r as! AXUIElement)
+        }
+    }
+    return result
+}
+
+/// Picks the AX element for `ref` only on positive evidence: the same CGWindowID, or a
+/// unique window whose title starts with the active tab title and carries the target profile label.
+func matchChromeAXWindow(ref: ChromeWindowRef, profileName: String, candidates: [AXUIElement]) -> AXUIElement? {
+    if let cgWid = ref.cgWid {
+        for w in candidates where getCGWindowId(for: w).map(Int.init) == cgWid {
+            return w
         }
     }
 
-    guard let targetWin = (bestScore > 0 ? bestWin : nil) ?? bestWin ?? parsedWindows.first else {
+    guard !ref.title.isEmpty else { return nil }
+    let targetLabel = profileName.lowercased()
+    let titleMatches = candidates.filter { w in
+        var tVal: CFTypeRef?
+        AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &tVal)
+        let axTitle = (tVal as? String) ?? ""
+        return axTitle.hasPrefix(ref.title) && chromeProfileLabel(fromAXTitle: axTitle) == targetLabel
+    }
+    return titleMatches.count == 1 ? titleMatches[0] : nil
+}
+
+func activateChromeWindow(profileDir: String, profiles: [ChromeProfile]) -> (win: AXUIElement?, winId: Int?) {
+    guard let targetProfile = profiles.first(where: { $0.dir == profileDir }),
+          let ref = locateChromeWindow(profileDir: profileDir, profiles: profiles) else {
         return (nil, nil)
     }
 
-    // Switch to the space containing this window before activating
     let cid = CGSMainConnectionID()
-    if let rawWins = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-        for rw in rawWins {
-            guard (rw[kCGWindowOwnerName as String] as? String) == "Google Chrome",
-                  let b = rw[kCGWindowBounds as String] as? [String: Any],
-                  let rx = b["X"] as? Double,
-                  let ry = b["Y"] as? Double,
-                  let rWid = rw[kCGWindowNumber as String] as? Int else { continue }
-            if abs(rx - targetWin.x) < 30 && abs(ry - targetWin.y) < 30 {
-                if let spaceInfo = findSpaceForWindowOrCoords(wid: rWid, x: rx, y: ry) {
-                    CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
-                    usleep(250_000)
-                }
-                break
-            }
-        }
+    if let cgWid = ref.cgWid,
+       let spaceInfo = findSpaceForWindowOrCoords(wid: cgWid, x: ref.x + ref.w / 2.0, y: ref.y + ref.h / 2.0) {
+        CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
+        usleep(300_000)
     }
 
-    let apps = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "com.google.Chrome" }
-    guard let chrome = apps.first else { return (nil, targetWin.winId) }
+    guard let chrome = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.google.Chrome" }) else {
+        return (nil, ref.asWinId)
+    }
     chrome.activate()
 
     let actScript = """
     tell application "Google Chrome"
         activate
         repeat with w in windows
-            if (id of w) is \(targetWin.winId) then
+            if (id of w) is \(ref.asWinId) then
                 set index of w to 1
                 exit repeat
             end if
@@ -843,83 +947,20 @@ func activateChromeWindow(profileDir: String, profiles: [(dir: String, name: Str
         var err: NSDictionary?
         _ = asObj.executeAndReturnError(&err)
     }
-    usleep(300_000)
 
-    let axApp = AXUIElementCreateApplication(chrome.processIdentifier)
-    var candidateWindows: [AXUIElement] = []
-    var seenHashes = Set<CFHashCode>()
-    func addWin(_ el: AXUIElement) {
-        let h = CFHash(el)
-        if !seenHashes.contains(h) {
-            seenHashes.insert(h)
-            candidateWindows.append(el)
+    // AX only lists windows on spaces that are currently shown, and a space switch
+    // takes effect asynchronously, so the target can appear after a delay.
+    for _ in 0..<20 {
+        usleep(100_000)
+        let candidates = collectAXWindows(pid: chrome.processIdentifier)
+        if let win = matchChromeAXWindow(ref: ref, profileName: targetProfile.name, candidates: candidates) {
+            return (win, ref.asWinId)
         }
     }
-
-    var winsRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-       let wins = winsRef as? [AXUIElement] {
-        wins.forEach { addWin($0) }
-    }
-    var mainVal: CFTypeRef?
-    if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainVal) == .success,
-       let m = mainVal { addWin(m as! AXUIElement) }
-    var focVal: CFTypeRef?
-    if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focVal) == .success,
-       let f = focVal { addWin(f as! AXUIElement) }
-
-    var bestAxWin: AXUIElement? = nil
-    var bestAxScore = -1000
-
-    for w in candidateWindows {
-        var sVal: CFTypeRef?
-        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sVal)
-        var sz = CGSize.zero
-        if let s = sVal { AXValueGetValue(s as! AXValue, .cgSize, &sz) }
-        guard sz.width >= 300 && sz.height >= 200 else { continue }
-
-        var tVal: CFTypeRef?
-        AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &tVal)
-        let title = (tVal as? String) ?? ""
-        let lowerTitle = title.lowercased()
-
-        var score = 0
-        let targetNameLower = targetProfile.name.lowercased()
-        if lowerTitle.contains("(\(targetNameLower))") || lowerTitle.contains("- \(targetNameLower)") {
-            score += 200
-        }
-
-        for other in profiles where other.dir != targetProfile.dir {
-            let otherNameLower = other.name.lowercased()
-            if lowerTitle.contains("(\(otherNameLower))") || lowerTitle.contains("- \(otherNameLower)") {
-                score -= 200
-            }
-        }
-
-        for term in targetProfile.matches {
-            if lowerTitle.contains(term) {
-                score += 50
-            }
-        }
-
-        if !targetWin.title.isEmpty && (title.contains(targetWin.title) || targetWin.title.contains(title)) {
-            score += 100
-        }
-
-        if score > bestAxScore {
-            bestAxScore = score
-            bestAxWin = w
-        }
-    }
-
-    if let win = bestAxWin, bestAxScore > 0 {
-        return (win, targetWin.winId)
-    }
-
-    return (bestAxWin ?? candidateWindows.first, targetWin.winId)
+    return (nil, ref.asWinId)
 }
 
-func getDisplaysWithOutOfOrderSpaces(displays: [String: DisplayGeom], sortedEntries: [WindowEntry], running: [NSRunningApplication]) -> Set<String> {
+func getDisplaysWithOutOfOrderSpaces(displays: [String: DisplayGeom], sortedEntries: [WindowEntry], running: [NSRunningApplication], chromeProfiles: [ChromeProfile]) -> Set<String> {
     var outOfOrderDisplays = Set<String>()
     let cid = CGSMainConnectionID()
     guard let spacesArr = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] else { return outOfOrderDisplays }
@@ -964,21 +1005,20 @@ func getDisplaysWithOutOfOrderSpaces(displays: [String: DisplayGeom], sortedEntr
 
         for entry in roleEntries {
             var matchedIdx: Int? = nil
-            let candidateApps: [NSRunningApplication]
             if entry.type == "chrome_profile" {
-                candidateApps = running.filter { $0.bundleIdentifier == "com.google.Chrome" }
-            } else if entry.type == "pwa" {
-                candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
-            } else {
-                candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
-            }
-            let pid = candidateApps.first?.processIdentifier ?? 0
-
-            for cs in curSpaces {
-                if cs.pid == pid {
-                    matchedIdx = cs.spaceIdx
-                    break
+                // Every Chrome profile window shares one pid, so only the window ID identifies its space.
+                if let cgWid = locateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles)?.cgWid {
+                    matchedIdx = curSpaces.first(where: { $0.wid == cgWid })?.spaceIdx
                 }
+            } else {
+                let candidateApps: [NSRunningApplication]
+                if entry.type == "pwa" {
+                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
+                } else {
+                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
+                }
+                let pid = candidateApps.first?.processIdentifier ?? 0
+                matchedIdx = curSpaces.first(where: { $0.pid == pid })?.spaceIdx
             }
 
             if let idx = matchedIdx {
@@ -1039,33 +1079,37 @@ func restoreApps(displaysPath: String, inputPath: String) {
         return $0.app_name < $1.app_name
     }
 
-    let outOfOrderDisplays = getDisplaysWithOutOfOrderSpaces(displays: displays, sortedEntries: sortedEntries, running: running)
+    let outOfOrderDisplays = getDisplaysWithOutOfOrderSpaces(displays: displays, sortedEntries: sortedEntries, running: running, chromeProfiles: chromeProfiles)
     if !outOfOrderDisplays.isEmpty {
         for role in outOfOrderDisplays {
             let roleEntries = sortedEntries.filter { $0.display_role == role && $0.fullscreen }
             for entry in roleEntries {
-                let candidateApps: [NSRunningApplication]
+                let targetWin: AXUIElement?
                 if entry.type == "chrome_profile" {
-                    candidateApps = running.filter { $0.bundleIdentifier == "com.google.Chrome" }
-                } else if entry.type == "pwa" {
-                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
+                    targetWin = activateChromeWindow(profileDir: entry.profile_dir ?? "Default", profiles: chromeProfiles).win
                 } else {
-                    candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
+                    let candidateApps: [NSRunningApplication]
+                    if entry.type == "pwa" {
+                        candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id || $0.localizedName == entry.app_name }
+                    } else {
+                        candidateApps = running.filter { $0.bundleIdentifier == entry.bundle_id }
+                    }
+                    guard let targetApp = candidateApps.first else { continue }
+                    if let spaceInfo = findSpaceForPid(targetApp.processIdentifier) {
+                        let cid = CGSMainConnectionID()
+                        CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
+                        usleep(150_000)
+                    }
+                    let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
+                    var wRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &wRef) != .success || wRef == nil {
+                        var wsRef: CFTypeRef?
+                        AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wsRef)
+                        wRef = (wsRef as? [AXUIElement])?.first
+                    }
+                    targetWin = wRef as! AXUIElement?
                 }
-                guard let targetApp = candidateApps.first else { continue }
-                if let spaceInfo = findSpaceForPid(targetApp.processIdentifier) {
-                    let cid = CGSMainConnectionID()
-                    CGSManagedDisplaySetCurrentSpace(cid, spaceInfo.dispId as CFString, spaceInfo.spaceId)
-                    usleep(150_000)
-                }
-                let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-                var wRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &wRef) != .success || wRef == nil {
-                    var wsRef: CFTypeRef?
-                    AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &wsRef)
-                    wRef = (wsRef as? [AXUIElement])?.first
-                }
-                if let w = wRef as! AXUIElement? {
+                if let w = targetWin {
                     var fullRef: CFTypeRef?
                     AXUIElementCopyAttributeValue(w, "AXFullScreen" as CFString, &fullRef)
                     if (fullRef as? Bool) == true {
@@ -1152,7 +1196,10 @@ func restoreApps(displaysPath: String, inputPath: String) {
             targetWin = findStandardWindow(in: windows) ?? windows.first
         }
 
-        guard let win = targetWin else { continue }
+        guard let win = targetWin else {
+            printErr("Warning: could not identify the window for \(entryLabel(entry)); left it where it is")
+            continue
+        }
 
         var fullRef: CFTypeRef?
         var posRef: CFTypeRef?
