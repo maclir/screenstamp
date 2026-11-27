@@ -9,6 +9,7 @@ SWIFTC ?= swiftc
 APPDIR ?= $(HOME)/Applications
 LAUNCH_AGENTS_DIR ?= $(HOME)/Library/LaunchAgents
 LAUNCHCTL ?= launchctl
+TCCUTIL ?= tccutil
 MENU ?= yes
 
 ACTION := $(firstword $(MAKECMDGOALS))
@@ -77,12 +78,12 @@ install: build-helper
 	@echo "  under System Settings > Privacy & Security > Accessibility."
 
 menu:
-	@SWIFTC="$(SWIFTC)" LAUNCHCTL="$(LAUNCHCTL)" \
+	@SWIFTC="$(SWIFTC)" LAUNCHCTL="$(LAUNCHCTL)" TCCUTIL="$(TCCUTIL)" \
 		SCREENSTAMP_APP_DIR="$(DESTDIR)$(APPDIR)" SCREENSTAMP_LAUNCH_AGENTS_DIR="$(DESTDIR)$(LAUNCH_AGENTS_DIR)" \
 		./menubar/install ./menubar/Screenstamp.swift "$(BINDIR)/screenstamp"
 
 uninstall:
-	@LAUNCHCTL="$(LAUNCHCTL)" \
+	@LAUNCHCTL="$(LAUNCHCTL)" TCCUTIL="$(TCCUTIL)" \
 		SCREENSTAMP_APP_DIR="$(DESTDIR)$(APPDIR)" SCREENSTAMP_LAUNCH_AGENTS_DIR="$(DESTDIR)$(LAUNCH_AGENTS_DIR)" \
 		./menubar/install --uninstall
 	@rm -f "$(DESTDIR)$(BINDIR)/screenstamp" "$(DESTDIR)$(BINDIR)/screenstamp-app-helper" "$(DESTDIR)$(BINDIR)/screenstamp-app-helper.swift"

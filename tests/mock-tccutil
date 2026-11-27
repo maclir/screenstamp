@@ -1,0 +1,10 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+[[ -n "${TCCUTIL_CAPTURE_FILE:-}" ]] || {
+  print -u2 -- "TCCUTIL_CAPTURE_FILE is required"
+  exit 2
+}
+
+print -r -- "$*" >> "$TCCUTIL_CAPTURE_FILE"

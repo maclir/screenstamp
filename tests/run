@@ -9,6 +9,7 @@ readonly MOCK="$TEST_DIR/mock-displayplacer"
 readonly MOCK_BREW="$TEST_DIR/mock-brew"
 readonly MOCK_HELPER="$TEST_DIR/mock-app-helper"
 readonly MOCK_LAUNCHCTL="$TEST_DIR/mock-launchctl"
+readonly MOCK_TCCUTIL="$TEST_DIR/mock-tccutil"
 readonly FIXTURES="$TEST_DIR/fixtures"
 
 integer passed=0
@@ -372,13 +373,16 @@ brew_capture="$temporary_root/brew-arguments.txt"
 install_apps="$temporary_root/install-applications"
 install_agents="$temporary_root/install-launch-agents"
 launchctl_capture="$temporary_root/launchctl-arguments.txt"
+tccutil_capture="$temporary_root/tccutil-arguments.txt"
 if BREW_CAPTURE_FILE="$brew_capture" \
   LAUNCHCTL_CAPTURE_FILE="$launchctl_capture" \
+  TCCUTIL_CAPTURE_FILE="$tccutil_capture" \
   make -s -C "$PROJECT_DIR" install \
     PREFIX="$install_prefix" \
     APPDIR="$install_apps" \
     LAUNCH_AGENTS_DIR="$install_agents" \
     LAUNCHCTL="$MOCK_LAUNCHCTL" \
+    TCCUTIL="$MOCK_TCCUTIL" \
     DISPLAYPLACER=screenstamp-test-missing-displayplacer \
     BREW="$MOCK_BREW" \
     > "$temporary_root/install.out" 2> "$temporary_root/install.err"; then
@@ -414,20 +418,46 @@ else
   fail "make install builds the menu bar app and starts it at login"
 fi
 
-: > "$launchctl_capture"
+if [[ ! -e "$tccutil_capture" ]]; then
+  pass "a first install leaves privacy grants alone"
+else
+  fail "a first install leaves privacy grants alone"
+fi
+
+codesign --force --sign - --identifier screenstamp.test.previous-build "$install_apps/Screenstamp.app" 2> /dev/null
 if LAUNCHCTL_CAPTURE_FILE="$launchctl_capture" \
+  TCCUTIL_CAPTURE_FILE="$tccutil_capture" \
+  make -s -C "$PROJECT_DIR" menu \
+    PREFIX="$install_prefix" \
+    APPDIR="$install_apps" \
+    LAUNCH_AGENTS_DIR="$install_agents" \
+    LAUNCHCTL="$MOCK_LAUNCHCTL" \
+    TCCUTIL="$MOCK_TCCUTIL" > /dev/null 2> "$temporary_root/reinstall.err" && \
+  [[ "$(<"$tccutil_capture")" == "reset All com.screenstamp.menu" ]]; then
+  pass "installing a different build removes the previous build's privacy grants"
+else
+  fail "installing a different build removes the previous build's privacy grants"
+  /bin/cat -- "$temporary_root/reinstall.err" >&2
+fi
+
+: > "$launchctl_capture"
+: > "$tccutil_capture"
+if LAUNCHCTL_CAPTURE_FILE="$launchctl_capture" \
+  TCCUTIL_CAPTURE_FILE="$tccutil_capture" \
   make -s -C "$PROJECT_DIR" uninstall \
     PREFIX="$install_prefix" \
     APPDIR="$install_apps" \
     LAUNCH_AGENTS_DIR="$install_agents" \
-    LAUNCHCTL="$MOCK_LAUNCHCTL" > /dev/null 2> "$temporary_root/uninstall.err" && \
+    LAUNCHCTL="$MOCK_LAUNCHCTL" \
+    TCCUTIL="$MOCK_TCCUTIL" > /dev/null 2> "$temporary_root/uninstall.err" && \
+  [[ "$(<"$tccutil_capture")" == "reset All com.screenstamp.menu" ]] && \
   [[ ! -e "$install_apps/Screenstamp.app" ]] && \
   [[ ! -e "$installed_plist" ]] && \
   [[ ! -e "$install_prefix/bin/screenstamp" ]] && \
   grep -Fqx "bootout gui/$(id -u)/com.screenstamp.menu" "$launchctl_capture"; then
-  pass "make uninstall stops and removes the menu bar app and the command"
+  pass "make uninstall stops and removes the menu bar app, its privacy grants, and the command"
 else
-  fail "make uninstall stops and removes the menu bar app and the command"
+  fail "make uninstall stops and removes the menu bar app, its privacy grants, and the command"
   /bin/cat -- "$temporary_root/uninstall.err" >&2
 fi
 
@@ -454,6 +484,8 @@ script_agents="$temporary_root/script-launch-agents"
 if BREW_CAPTURE_FILE="$script_brew_capture" \
   LAUNCHCTL_CAPTURE_FILE="$temporary_root/script-launchctl.txt" \
   LAUNCHCTL="$MOCK_LAUNCHCTL" \
+  TCCUTIL_CAPTURE_FILE="$temporary_root/script-tccutil.txt" \
+  TCCUTIL="$MOCK_TCCUTIL" \
   SCREENSTAMP_APP_DIR="$script_apps" \
   SCREENSTAMP_LAUNCH_AGENTS_DIR="$script_agents" \
   SCREENSTAMP_INSTALL_DIR="$script_install_dir" \
