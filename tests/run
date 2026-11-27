@@ -391,6 +391,7 @@ if [[ -x "$install_apps/Screenstamp.app/Contents/MacOS/Screenstamp" ]] && \
   [[ "$(plutil -extract EnvironmentVariables.SCREENSTAMP_BIN raw -o - "$installed_plist")" == "$install_prefix/bin/screenstamp" ]] && \
   [[ "$(plutil -extract ProgramArguments.0 raw -o - "$installed_plist")" == "$install_apps/Screenstamp.app/Contents/MacOS/Screenstamp" ]] && \
   [[ "$(plutil -extract KeepAlive.SuccessfulExit raw -o - "$installed_plist")" == "false" ]] && \
+  [[ -n "$(plutil -extract NSAppleEventsUsageDescription raw -o - "$install_apps/Screenstamp.app/Contents/Info.plist")" ]] && \
   grep -Fqx "bootstrap gui/$(id -u) $installed_plist" "$launchctl_capture"; then
   pass "make install builds the menu bar app and starts it at login"
 else

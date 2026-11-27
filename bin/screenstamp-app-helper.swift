@@ -471,7 +471,9 @@ func saveApps(displaysPath: String, outputPath: String) {
     let displays = parseDisplays(from: displaysPath)
     let spacesInfo = querySpacesInfo(displays: displays)
     let chromeProfiles = loadChromeProfiles()
-    let chromeWindows = queryChromeWindowsWithIds().filter { !$0.title.isEmpty }
+    // Saving without the browser windows would silently drop them from the profile.
+    guard let allChromeWindows = queryChromeWindowsWithIds() else { exit(1) }
+    let chromeWindows = allChromeWindows.filter { !$0.title.isEmpty }
     var entries: [WindowEntry] = []
 
     let ignoredOwners: Set<String> = [
@@ -734,7 +736,9 @@ let chromeCgBoundsTolerance = 20.0
 
 typealias ChromeASWindow = (winId: Int, title: String, allText: String, x: Double, y: Double, w: Double, h: Double)
 
-func queryChromeWindowsWithIds() -> [ChromeASWindow] {
+/// Returns nil when Chrome is running but refuses the Apple Event, so callers can tell
+/// "no browser windows" apart from missing Automation permission.
+func queryChromeWindowsWithIds() -> [ChromeASWindow]? {
     // Reading `URL of tabs` as one list is one Apple event per window instead of two per tab.
     let script = """
     tell application "Google Chrome"
@@ -756,7 +760,15 @@ func queryChromeWindowsWithIds() -> [ChromeASWindow] {
     var parsed: [ChromeASWindow] = []
     guard let asObj = NSAppleScript(source: script) else { return parsed }
     var err: NSDictionary?
-    guard let outStr = asObj.executeAndReturnError(&err).stringValue else { return parsed }
+    guard let outStr = asObj.executeAndReturnError(&err).stringValue else {
+        let chromeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
+        if let err, chromeRunning {
+            let reason = err[NSAppleScript.errorMessage] as? String ?? "error \(err[NSAppleScript.errorNumber] ?? "unknown")"
+            printErr("screenstamp: cannot read Google Chrome windows: \(reason). Allow control of Google Chrome in System Settings > Privacy & Security > Automation.")
+            return nil
+        }
+        return parsed
+    }
     for row in outStr.components(separatedBy: "<#ROW#>") {
         let cols = row.components(separatedBy: "<#COL#>")
         guard cols.count >= 4, let wid = Int(cols[0]) else { continue }
@@ -805,7 +817,7 @@ func closestChromeCgWindows(x: Double, y: Double, w: Double, h: Double, among ra
 /// best-scoring window per profile. PWA windows have no title and are excluded.
 func buildChromeWindowRefs(profiles: [ChromeProfile]) -> [String: ChromeWindowRef] {
     var best: [String: (win: ChromeASWindow, score: Int)] = [:]
-    for w in queryChromeWindowsWithIds() where !w.title.isEmpty {
+    for w in queryChromeWindowsWithIds() ?? [] where !w.title.isEmpty {
         let dir = resolveChromeProfile(title: w.title, text: w.allText, profiles: profiles).dir
         guard let profile = profiles.first(where: { $0.dir == dir }) else { continue }
         let score = scoreChromeProfile(title: w.title, allText: w.allText, profile: profile)
