@@ -280,7 +280,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
             let key = index < 9 ? "\(index + 1)" : ""
             let load = item(profile.name, #selector(load(_:)), key: key)
             load.representedObject = profile.name
-            load.state = profile.fit == .current ? .on : .off
             load.isEnabled = !busy && profile.fit != .mismatch
             if profile.fit == .mismatch {
                 load.attributedTitle = titled(profile.name, note: "\(profile.displays) display\(profile.displays == 1 ? "" : "s")")
@@ -293,7 +292,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
             apps.representedObject = profile.name
             apps.keyEquivalentModifierMask = [.command, .option]
             apps.isAlternate = true
-            apps.state = load.state
             apps.isEnabled = !busy && profile.hasApps
             menu.addItem(apps)
         }

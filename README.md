@@ -33,7 +33,7 @@ make install
 
 Both installers also build `Screenstamp.app` with system Swift, put it in `~/Applications`, and register the LaunchAgent `com.screenstamp.menu` so it starts at login. The menu lists your saved layouts:
 
-- Click a layout (or press ⌘1–⌘9) to load its displays and apps. A check mark shows the layout that matches the connected displays; layouts saved for a different number of displays are disabled.
+- Click a layout (or press ⌘1–⌘9) to load its displays and apps. Clicking a layout loads it again even if it is already applied; layouts saved for a different number of displays are disabled.
 - Hold ⌥ to load only the apps from a layout.
 - **Save Current Layout…** saves under a new name, or replaces an existing layout with the same name.
 
