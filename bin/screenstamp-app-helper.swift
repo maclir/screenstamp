@@ -75,15 +75,35 @@ func parseDisplays(from path: String) -> [String: DisplayGeom] {
     return displays
 }
 
-func loadChromeProfiles() -> [ChromeProfile] {
-    var rawProfiles: [ChromeProfile] = []
-    let localStatePath = ("~/Library/Application Support/Google/Chrome/Local State" as NSString).expandingTildeInPath
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
+func readChromeInfoCache(at path: String) -> [String: [String: Any]]? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let profileObj = json["profile"] as? [String: Any],
-          let infoCache = profileObj["info_cache"] as? [String: [String: Any]] else {
-        return rawProfiles
+          let profileObj = json["profile"] as? [String: Any] else { return nil }
+    return profileObj["info_cache"] as? [String: [String: Any]]
+}
+
+/// Chrome's profile list, or nil when it cannot be read.
+///
+/// macOS denies the menu bar app, a background launchd session, access to other apps'
+/// data without prompting. Each successful read is copied next to the saved profiles
+/// so the menu bar app can use the copy a terminal run left behind.
+func loadChromeProfiles(cacheDir: String) -> [ChromeProfile]? {
+    let localStatePath = ("~/Library/Application Support/Google/Chrome/Local State" as NSString).expandingTildeInPath
+    let cachePath = (cacheDir as NSString).appendingPathComponent(".chrome-profiles.json")
+    let infoCache: [String: [String: Any]]
+    if let live = readChromeInfoCache(at: localStatePath) {
+        infoCache = live
+        if readChromeInfoCache(at: cachePath).map({ NSDictionary(dictionary: $0) != NSDictionary(dictionary: live) }) ?? true,
+           let data = try? JSONSerialization.data(withJSONObject: ["profile": ["info_cache": live]], options: [.sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: cachePath), options: .atomic)
+        }
+    } else if FileManager.default.fileExists(atPath: localStatePath) || FileManager.default.fileExists(atPath: cachePath) {
+        guard let cached = readChromeInfoCache(at: cachePath) else { return nil }
+        infoCache = cached
+    } else {
+        return []
     }
+    var rawProfiles: [ChromeProfile] = []
 
     for (dirName, info) in infoCache {
         var names: [String] = []
@@ -470,15 +490,20 @@ func saveApps(displaysPath: String, outputPath: String) {
 
     let displays = parseDisplays(from: displaysPath)
     let spacesInfo = querySpacesInfo(displays: displays)
-    let chromeProfiles = loadChromeProfiles()
     // Saving without the browser windows would silently drop them from the profile.
     guard let allChromeWindows = queryChromeWindowsWithIds() else { exit(1) }
     let chromeWindows = allChromeWindows.filter { !$0.title.isEmpty }
+    let profileDir = ((outputPath as NSString).deletingLastPathComponent as String)
+    // Without the profile list every browser window is attributed to one guessed profile.
+    guard let chromeProfiles = chromeWindows.isEmpty ? [] : loadChromeProfiles(cacheDir: profileDir) else {
+        printErr("screenstamp: cannot read Google Chrome's profile list. Run 'screenstamp save <name>' once from Terminal, or give Screenstamp Full Disk Access in System Settings > Privacy & Security.")
+        exit(1)
+    }
     var entries: [WindowEntry] = []
 
     let ignoredOwners: Set<String> = [
         "Window Server", "Dock", "Spotlight", "ControlCenter", "NotificationCenter",
-        "SystemUIServer", "CursorUIViewService", "AutoFill", "Wi-Fi", "loginwindow",
+        "SystemUIServer", "CursorUIViewService", "AutoFill", "Wi-Fi", "loginwindow", "universalAccessAuthWarn",
         "WindowManager", "AirPlay", "AirPlay Screen Mirroring", "AirPlayUIAgent",
         "GlobalProtect", "screencapture", "TextInputMenuAgent"
     ]
@@ -1355,7 +1380,7 @@ func restoreApps(displaysPath: String, inputPath: String) {
     launchMissingApps(entries: entries)
 
     let running = NSWorkspace.shared.runningApplications
-    let chromeProfiles = loadChromeProfiles()
+    let chromeProfiles = loadChromeProfiles(cacheDir: (inputPath as NSString).deletingLastPathComponent) ?? []
     let uuidToRole = displayRolesByUUID(displays: displays)
 
     var sortedEntries = entries

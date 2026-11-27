@@ -66,6 +66,22 @@ else
   fail "save captures app placements alongside display settings"
 fi
 
+if SCREENSTAMP_PROFILE_DIR="$profile_dir" \
+  DISPLAYPLACER_BIN="$MOCK" \
+  DISPLAYPLACER_LIST_FILE="$FIXTURES/reference-list.txt" \
+  SCREENSTAMP_APP_HELPER_BIN="$MOCK_HELPER" \
+  APP_HELPER_SAVE_ERROR="screenstamp: cannot read Google Chrome's profile list." \
+  "$COMMAND" save unreadable-apps > /dev/null 2> "$temporary_root/save-unreadable.err"; then
+  fail "save fails when app placements cannot be saved"
+elif grep -Fq "could not save app placements" "$temporary_root/save-unreadable.err" && \
+  grep -Fq "cannot read Google Chrome's profile list" "$temporary_root/save-unreadable.err"; then
+  pass "save fails when app placements cannot be saved"
+else
+  fail "save fails when app placements cannot be saved"
+  /bin/cat -- "$temporary_root/save-unreadable.err" >&2
+fi
+rm -f -- "$profile_dir"/unreadable-apps.*
+
 helper_save_apps_capture="$temporary_root/helper-save-apps.txt"
 if SCREENSTAMP_PROFILE_DIR="$profile_dir" \
   DISPLAYPLACER_BIN="$MOCK" \

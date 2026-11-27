@@ -309,7 +309,10 @@ save_profile() {
     if helper="$(get_app_helper 2>/dev/null)"; then
       displays_json_file="$(mktemp "${TMPDIR:-/tmp}/screenstamp-displays.XXXXXX")"
       print -r -- "$state" | state_to_displays_json > "$displays_json_file"
-      eval "$helper save \"$displays_json_file\" \"$PROFILE_DIR/$name.apps\"" || print -u2 -- "screenstamp: could not save app placements"
+      if ! eval "$helper save \"$displays_json_file\" \"$PROFILE_DIR/$name.apps\""; then
+        rm -f -- "$displays_json_file"
+        die "could not save app placements"
+      fi
       rm -f -- "$displays_json_file"
     fi
   fi
