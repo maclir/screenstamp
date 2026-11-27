@@ -35,11 +35,12 @@ Both installers also build `Screenstamp.app` with system Swift, put it in `~/App
 
 - Click a layout (or press ⌘1–⌘9) to load its displays and apps. Clicking a layout loads it again even if it is already applied; layouts saved for a different number of displays are disabled.
 - Hold ⌥ to load only the apps from a layout.
-- **Save Current Layout…** saves under a new name, or replaces an existing layout with the same name.
+- **Save Layout…** saves under a new name, or replaces an existing layout with the same name.
+- A notification shows each result: the layout name with “Loaded”, “Apps placed”, “Saved”, or the error.
 
 The menu runs the installed `screenstamp` command, so it shares profiles with the terminal. The LaunchAgent keeps the `PATH` and any `SCREENSTAMP_PROFILE_DIR` or `XDG_CONFIG_HOME` from the shell that ran the installer; reinstall after changing them.
 
-macOS asks for Accessibility access for `Screenstamp.app` separately from your terminal; choose **Grant Accessibility Access…** in the menu. The first save or load with Google Chrome open also asks to let Screenstamp control Google Chrome (**Privacy & Security > Automation**); without it, saving fails instead of leaving Chrome out of the layout. The app is signed ad hoc, so reinstalling can require granting both again.
+macOS asks for Accessibility access for `Screenstamp.app` separately from your terminal; choose **Allow Accessibility…** in the menu. The first save or load with Google Chrome open also asks to let Screenstamp control Google Chrome (**Privacy & Security > Automation**); without it, saving fails instead of leaving Chrome out of the layout. The app is signed ad hoc, so reinstalling can require granting both again.
 
 Override the locations with `make install APPDIR=… LAUNCH_AGENTS_DIR=…` (or `SCREENSTAMP_APP_DIR` and `SCREENSTAMP_LAUNCH_AGENTS_DIR` for `install.sh`). Skip the app with `make install MENU=no` or `SCREENSTAMP_MENU=no`. `make uninstall` stops and removes the app and the command.
 

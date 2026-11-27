@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import UserNotifications
 
 // The rosette mark in a 32×32 box with y pointing down: a scalloped seal
 // with a display and its stand cut out, and the display's left-half window
@@ -164,7 +165,7 @@ func isValidName(_ name: String) -> Bool {
 }
 
 @main
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate, UNUserNotificationCenterDelegate {
     static func main() {
         let arguments = CommandLine.arguments
         if arguments.count == 3, arguments[1] == "--write-iconset" {
@@ -202,6 +203,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         statusItem.menu = menu
         updateIcon()
         refresh()
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert]) { _, _ in }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screensChanged),
@@ -258,7 +262,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         let busy = running != nil
 
         if !trusted {
-            menu.addItem(item("Grant Accessibility Access…", #selector(grantAccess)))
+            menu.addItem(item("Allow Accessibility…", #selector(grantAccess)))
             menu.addItem(.separator())
         }
         if let running {
@@ -274,7 +278,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         if let listError {
             menu.addItem(disabled(listError))
         } else if profiles.isEmpty {
-            menu.addItem(disabled("No saved layouts"))
+            menu.addItem(disabled("No layouts"))
         }
         for (index, profile) in profiles.enumerated() {
             let key = index < 9 ? "\(index + 1)" : ""
@@ -288,7 +292,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
 
             // Shown in place of the profile while Option is held.
             let apps = item(profile.name, #selector(loadApps(_:)), key: key)
-            apps.attributedTitle = titled(profile.name, note: profile.hasApps ? "apps only" : "no apps saved")
+            apps.attributedTitle = titled(profile.name, note: profile.hasApps ? "apps only" : "no apps")
             apps.representedObject = profile.name
             apps.keyEquivalentModifierMask = [.command, .option]
             apps.isAlternate = true
@@ -297,7 +301,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         }
 
         menu.addItem(.separator())
-        let save = item("Save Current Layout…", #selector(save), key: "s")
+        let save = item("Save Layout…", #selector(save), key: "s")
         save.isEnabled = !busy
         menu.addItem(save)
         menu.addItem(.separator())
@@ -327,21 +331,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
 
     @objc func load(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
-        perform(["load", name], describing: "Loading “\(name)”…")
+        perform(["load", name], name: name, running: "Loading \(name)…", done: "Loaded")
     }
 
     @objc func loadApps(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
-        perform(["load-apps", name], describing: "Placing apps from “\(name)”…")
+        perform(["load-apps", name], name: name, running: "Placing \(name) apps…", done: "Apps placed")
     }
 
     @objc func save() {
         let current = profiles.first { $0.fit == .current }?.name ?? ""
         guard let name = promptForName(suggesting: current) else { return }
-        perform(["save", name], describing: "Saving “\(name)”…")
+        perform(["save", name], name: name, running: "Saving \(name)…", done: "Saved")
     }
 
-    func perform(_ arguments: [String], describing description: String) {
+    func perform(_ arguments: [String], name: String, running description: String, done: String) {
         running = description
         updateIcon()
         DispatchQueue.global().async {
@@ -351,9 +355,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
                 if result.status == 0 {
                     self.lastError = nil
                     self.errorUnseen = false
+                    self.notify(name, done)
                 } else {
                     self.lastError = result.message
                     self.errorUnseen = true
+                    self.notify(name, result.message)
                 }
                 self.updateIcon()
                 self.refresh()
@@ -361,10 +367,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         }
     }
 
+    // One notification at a time: each result replaces the previous one.
+    func notify(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "result", content: content, trigger: nil))
+    }
+
+    // The app has no windows, so macOS would otherwise hold banners back
+    // while the save prompt has it frontmost.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
     func promptForName(suggesting suggestion: String) -> String? {
         let alert = NSAlert()
-        alert.messageText = "Save current layout"
-        alert.informativeText = "Saves the connected displays and open windows."
+        alert.messageText = "Save Layout"
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
 
@@ -403,21 +423,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         describe(name: field.stringValue.trimmingCharacters(in: .whitespaces))
     }
 
+    // The button carries the outcome: Replace for an existing name, disabled
+    // for a name the CLI would reject.
     func describe(name: String) {
         guard let hint = saveHint, let button = saveAlert?.buttons.first else { return }
-        if name.isEmpty {
-            hint.stringValue = "Letters, numbers, dots, underscores and hyphens."
-            button.title = "Save"
-        } else if !isValidName(name) {
-            hint.stringValue = "Use letters, numbers, dots, underscores and hyphens, starting with a letter or number."
-            button.title = "Save"
-        } else if profiles.contains(where: { $0.name == name }) {
-            hint.stringValue = "“\(name)” exists. Saving replaces it with the current displays and windows."
-            button.title = "Replace"
-        } else {
-            hint.stringValue = "Creates a new layout named “\(name)”."
-            button.title = "Save"
-        }
+        let valid = isValidName(name)
+        button.isEnabled = valid
+        button.title = profiles.contains(where: { $0.name == name }) ? "Replace" : "Save"
+        hint.stringValue = valid || name.isEmpty ? "" : "Letters, numbers, . _ -"
     }
 
     @objc func grantAccess() {
