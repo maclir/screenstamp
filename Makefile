@@ -6,6 +6,10 @@ BINDIR ?= $(PREFIX)/bin
 BREW ?= brew
 DISPLAYPLACER ?= displayplacer
 SWIFTC ?= swiftc
+APPDIR ?= $(HOME)/Applications
+LAUNCH_AGENTS_DIR ?= $(HOME)/Library/LaunchAgents
+LAUNCHCTL ?= launchctl
+MENU ?= yes
 
 ACTION := $(firstword $(MAKECMDGOALS))
 POSITIONAL_NAME := $(word 2,$(MAKECMDGOALS))
@@ -16,12 +20,14 @@ ifneq ($(filter save load save-apps load-apps apps save-displays load-displays d
 .PHONY: $(POSITIONAL_GOALS)
 endif
 
-.PHONY: help install save load save-displays load-displays displays save-apps load-apps apps permissions list test build-helper
+.PHONY: help install uninstall menu save load save-displays load-displays displays save-apps load-apps apps permissions list test build-helper
 
 help:
 	@echo "Screenstamp — portable display layouts for macOS"
 	@echo
-	@echo "  make install               Install displayplacer and screenstamp"
+	@echo "  make install               Install displayplacer, screenstamp and the menu bar app"
+	@echo "  make install MENU=no       Install without the menu bar app"
+	@echo "  make uninstall             Remove screenstamp and the menu bar app"
 	@echo "  make save office           Save current layout and app placements as 'office'"
 	@echo "  make load office           Apply 'office' to connected displays and place apps"
 	@echo "  make save-displays office  Save only display layout for 'office'"
@@ -56,6 +62,7 @@ install: build-helper
 	@if [ -f ./bin/screenstamp-app-helper.swift ]; then \
 		install -m 755 ./bin/screenstamp-app-helper.swift "$(DESTDIR)$(BINDIR)/screenstamp-app-helper.swift"; \
 	fi
+	@if [ "$(MENU)" != "no" ]; then $(MAKE) -s menu; fi
 	@echo
 	@echo "Screenstamp is ready:"
 	@echo "  screenstamp save office"
@@ -68,6 +75,17 @@ install: build-helper
 	@echo "macOS Permissions:"
 	@echo "  Run 'screenstamp permissions' or grant Accessibility permissions to your terminal"
 	@echo "  under System Settings > Privacy & Security > Accessibility."
+
+menu:
+	@SWIFTC="$(SWIFTC)" LAUNCHCTL="$(LAUNCHCTL)" \
+		SCREENSTAMP_APP_DIR="$(DESTDIR)$(APPDIR)" SCREENSTAMP_LAUNCH_AGENTS_DIR="$(DESTDIR)$(LAUNCH_AGENTS_DIR)" \
+		./menubar/install ./menubar/Screenstamp.swift "$(BINDIR)/screenstamp"
+
+uninstall:
+	@LAUNCHCTL="$(LAUNCHCTL)" \
+		SCREENSTAMP_APP_DIR="$(DESTDIR)$(APPDIR)" SCREENSTAMP_LAUNCH_AGENTS_DIR="$(DESTDIR)$(LAUNCH_AGENTS_DIR)" \
+		./menubar/install --uninstall
+	@rm -f "$(DESTDIR)$(BINDIR)/screenstamp" "$(DESTDIR)$(BINDIR)/screenstamp-app-helper" "$(DESTDIR)$(BINDIR)/screenstamp-app-helper.swift"
 
 save:
 	@$(call validate_profile_invocation)

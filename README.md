@@ -29,6 +29,20 @@ make install
 
 `make install` defaults to `~/.local/bin/screenstamp`; override it with `make install PREFIX=/another/path`. Ensure the selected `bin` directory is on your `PATH`.
 
+### Menu bar app
+
+Both installers also build `Screenstamp.app` with system Swift, put it in `~/Applications`, and register the LaunchAgent `com.screenstamp.menu` so it starts at login. The menu lists your saved layouts:
+
+- Click a layout (or press ⌘1–⌘9) to load its displays and apps. A check mark shows the layout that matches the connected displays; layouts saved for a different number of displays are disabled.
+- Hold ⌥ to load only the apps from a layout.
+- **Save Current Layout…** saves under a new name, or replaces an existing layout with the same name.
+
+The menu runs the installed `screenstamp` command, so it shares profiles with the terminal. The LaunchAgent keeps the `PATH` and any `SCREENSTAMP_PROFILE_DIR` or `XDG_CONFIG_HOME` from the shell that ran the installer; reinstall after changing them.
+
+macOS asks for Accessibility access for `Screenstamp.app` separately from your terminal; choose **Grant Accessibility Access…** in the menu. The app is signed ad hoc, so reinstalling can require granting it again.
+
+Override the locations with `make install APPDIR=… LAUNCH_AGENTS_DIR=…` (or `SCREENSTAMP_APP_DIR` and `SCREENSTAMP_LAUNCH_AGENTS_DIR` for `install.sh`). Skip the app with `make install MENU=no` or `SCREENSTAMP_MENU=no`. `make uninstall` stops and removes the app and the command.
+
 ### Post-Installation: Automated Permissions Setup
 
 Because Screenstamp inspects and moves application windows across displays, macOS requires granting **Accessibility** permissions to your terminal:
@@ -102,6 +116,7 @@ screenstamp load-apps office
 
 ```sh
 screenstamp list
+screenstamp list --long   # name, displays, apps saved, fit with connected displays
 ```
 
 Names may contain letters, numbers, dots, underscores, and hyphens. Saving an existing name updates that screen stamp.

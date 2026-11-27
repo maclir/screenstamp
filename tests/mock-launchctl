@@ -1,0 +1,10 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+[[ -n "${LAUNCHCTL_CAPTURE_FILE:-}" ]] || {
+  print -u2 -- "LAUNCHCTL_CAPTURE_FILE is required"
+  exit 2
+}
+
+print -r -- "$*" >> "$LAUNCHCTL_CAPTURE_FILE"

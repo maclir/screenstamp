@@ -1,0 +1,157 @@
+#!/bin/sh
+
+# Builds Screenstamp.app and registers it with launchd so it starts at login.
+#
+#   install <Screenstamp.swift> <screenstamp command>
+#   install --uninstall
+
+set -eu
+
+SWIFTC="${SWIFTC:-swiftc}"
+CODESIGN="${CODESIGN:-codesign}"
+ICONUTIL="${ICONUTIL:-iconutil}"
+LAUNCHCTL="${LAUNCHCTL:-launchctl}"
+app_dir="${SCREENSTAMP_APP_DIR:-$HOME/Applications}"
+agents_dir="${SCREENSTAMP_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+label="com.screenstamp.menu"
+app="$app_dir/Screenstamp.app"
+plist="$agents_dir/$label.plist"
+domain="gui/$(id -u)"
+work=""
+
+die() {
+  printf 'screenstamp menu: %s\n' "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  if [ -n "$work" ]; then
+    rm -rf -- "$work"
+  fi
+}
+
+xml() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+stop() {
+  "$LAUNCHCTL" bootout "$domain/$label" >/dev/null 2>&1 || true
+}
+
+if [ "${1:-}" = "--uninstall" ]; then
+  stop
+  rm -f -- "$plist"
+  rm -rf -- "$app"
+  exit 0
+fi
+
+[ "$#" -eq 2 ] || die "usage: install <Screenstamp.swift> <screenstamp command>"
+source="$1"
+command="$2"
+[ -f "$source" ] || die "source does not exist: $source"
+
+if ! command -v "$SWIFTC" >/dev/null 2>&1; then
+  printf 'Skipping the menu bar app: swiftc was not found (xcode-select --install).\n'
+  exit 0
+fi
+
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+work="$(mktemp -d "${TMPDIR:-/tmp}/screenstamp-menu.XXXXXX")" || die "could not create a build directory"
+bundle="$work/Screenstamp.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+
+"$SWIFTC" -O -swift-version 5 -parse-as-library -o "$bundle/Contents/MacOS/Screenstamp" "$source" || \
+  die "could not compile $source"
+"$bundle/Contents/MacOS/Screenstamp" --write-iconset "$work/Screenstamp.iconset" || die "could not draw the app icon"
+"$ICONUTIL" -c icns -o "$bundle/Contents/Resources/Screenstamp.icns" "$work/Screenstamp.iconset" || \
+  die "could not build the app icon"
+
+cat > "$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>$label</string>
+	<key>CFBundleName</key>
+	<string>Screenstamp</string>
+	<key>CFBundleExecutable</key>
+	<string>Screenstamp</string>
+	<key>CFBundleIconFile</key>
+	<string>Screenstamp</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>
+EOF
+
+"$CODESIGN" --force --sign - "$bundle" || die "could not sign Screenstamp.app"
+
+stop
+mkdir -p "$app_dir" "$agents_dir"
+rm -rf -- "$app"
+cp -R "$bundle" "$app"
+
+# launchd starts the app with a minimal environment, so the job carries the
+# installing shell's PATH (for displayplacer and swift) and any profile
+# location overrides.
+environment="		<key>PATH</key>
+		<string>$(xml "$PATH")</string>
+		<key>SCREENSTAMP_BIN</key>
+		<string>$(xml "$command")</string>"
+for variable in SCREENSTAMP_PROFILE_DIR SCREENSTAMP_CONFIG_DIR XDG_CONFIG_HOME DISPLAYPLACER_BIN SCREENSTAMP_APP_HELPER_BIN; do
+  eval "value=\${$variable:-}"
+  if [ -n "$value" ]; then
+    environment="$environment
+		<key>$variable</key>
+		<string>$(xml "$value")</string>"
+  fi
+done
+
+# KeepAlive on failure only: Quit stays quit until the next login, while a
+# crash is restarted.
+cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$label</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$(xml "$app/Contents/MacOS/Screenstamp")</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+$environment
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+EOF
+
+# bootout returns before launchd has released the label, so bootstrap can
+# briefly fail with an I/O error.
+attempt=1
+until "$LAUNCHCTL" bootstrap "$domain" "$plist"; do
+  [ "$attempt" -lt 5 ] || die "launchctl could not start $label"
+  attempt=$((attempt + 1))
+  sleep 1
+done
+
+printf 'Screenstamp is in the menu bar and starts at login (%s).\n' "$app"

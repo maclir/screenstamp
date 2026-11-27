@@ -4,11 +4,14 @@ set -eu
 
 SCREENSTAMP_SOURCE_URL="${SCREENSTAMP_SOURCE_URL:-https://raw.githubusercontent.com/maclir/screenstamp/main/bin/screenstamp}"
 SCREENSTAMP_HELPER_URL="${SCREENSTAMP_HELPER_URL:-https://raw.githubusercontent.com/maclir/screenstamp/main/bin/screenstamp-app-helper.swift}"
+SCREENSTAMP_MENU_URL="${SCREENSTAMP_MENU_URL:-https://raw.githubusercontent.com/maclir/screenstamp/main/menubar/Screenstamp.swift}"
+SCREENSTAMP_MENU_INSTALLER_URL="${SCREENSTAMP_MENU_INSTALLER_URL:-https://raw.githubusercontent.com/maclir/screenstamp/main/menubar/install}"
 SCREENSTAMP_BREW="${BREW:-brew}"
 SCREENSTAMP_DISPLAYPLACER="${DISPLAYPLACER:-displayplacer}"
 SCREENSTAMP_CURL="${CURL:-curl}"
 temporary_file=""
 temporary_helper=""
+temporary_menu_dir=""
 
 die() {
   printf 'screenstamp installer: %s\n' "$*" >&2
@@ -21,6 +24,9 @@ cleanup() {
   fi
   if [ -n "$temporary_helper" ] && [ -f "$temporary_helper" ]; then
     rm -f -- "$temporary_helper"
+  fi
+  if [ -n "$temporary_menu_dir" ] && [ -d "$temporary_menu_dir" ]; then
+    rm -rf -- "$temporary_menu_dir"
   fi
 }
 
@@ -73,6 +79,21 @@ fi
 
 [ -s "$source_file" ] || die "downloaded Screenstamp is empty"
 install -m 755 "$source_file" "$install_dir/screenstamp"
+
+if [ "${SCREENSTAMP_MENU:-yes}" != "no" ]; then
+  if [ -n "${SCREENSTAMP_SOURCE_FILE:-}" ]; then
+    menu_dir="$(dirname "$source_file")/../menubar"
+  else
+    temporary_menu_dir="$(mktemp -d "${TMPDIR:-/tmp}/screenstamp-menu-source.XXXXXX")" || \
+      die "could not create a temporary directory"
+    menu_dir="$temporary_menu_dir"
+    "$SCREENSTAMP_CURL" -fsSL "$SCREENSTAMP_MENU_URL" -o "$menu_dir/Screenstamp.swift" || \
+      die "could not download the menu bar app"
+    "$SCREENSTAMP_CURL" -fsSL "$SCREENSTAMP_MENU_INSTALLER_URL" -o "$menu_dir/install" || \
+      die "could not download the menu bar installer"
+  fi
+  /bin/sh "$menu_dir/install" "$menu_dir/Screenstamp.swift" "$install_dir/screenstamp"
+fi
 
 printf '\nScreenstamp is ready:\n'
 printf '  screenstamp save office\n'

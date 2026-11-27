@@ -24,7 +24,7 @@ Usage:
   screenstamp save-apps [--force] <name>
   screenstamp load-apps <name>
   screenstamp permissions
-  screenstamp list
+  screenstamp list [--long]
 
 Commands:
   save           Save display layout and window placements (both)
@@ -34,7 +34,9 @@ Commands:
   save-apps      Save only window placements
   load-apps      Restore only window placements
   permissions    Check or request macOS Accessibility permissions
-  list           List saved profiles
+  list           List saved profiles; --long adds tab-separated columns:
+                 name, display count, apps saved (yes/no), and fit with the
+                 connected displays (current, ready, or mismatch)
 
 Names may contain letters, numbers, dots, underscores, and hyphens.
 EOF
@@ -413,19 +415,49 @@ load_profile() {
 }
 
 list_profiles() {
-  local profile
+  local long=0
+  case "${1:-}" in
+    --long) long=1 ;;
+    "") ;;
+    *) usage >&2; exit 2 ;;
+  esac
+
+  local profile name rows apps fit current_rows
+  integer count current_count
   typeset -a profiles
 
   setopt local_options null_glob
   profiles=("$PROFILE_DIR"/*.profile)
 
-  if (( ${#profiles[@]} == 0 )); then
-    print -- "No profiles saved."
+  if (( ! long )); then
+    if (( ${#profiles[@]} == 0 )); then
+      print -- "No profiles saved."
+      return
+    fi
+    for profile in "${profiles[@]}"; do
+      print -- "${profile:t:r}"
+    done
     return
   fi
 
+  (( ${#profiles[@]} > 0 )) || return 0
+  current_rows="$(read_display_state | state_to_profile_rows)"
+  current_count="$(print -r -- "$current_rows" | awk 'NF { count++ } END { print count+0 }')"
+
   for profile in "${profiles[@]}"; do
-    print -- "${profile:t:r}"
+    name="${profile:t:r}"
+    rows="$(awk -v header="$PROFILE_HEADER" 'NR == 1 && $0 == header { next } NF' "$profile")"
+    count="$(print -r -- "$rows" | awk 'NF { count++ } END { print count+0 }')"
+    apps=no
+    [[ -r "$PROFILE_DIR/$name.apps" ]] && apps=yes
+    if [[ "$rows" == "$current_rows" ]]; then
+      fit=current
+    elif (( count == current_count )); then
+      fit=ready
+    else
+      fit=mismatch
+    fi
+    print -r -- "$name"$'\t'"$count"$'\t'"$apps"$'\t'"$fit"
   done
 }
 
@@ -462,8 +494,9 @@ main() {
       check_permissions
       ;;
     list)
-      [[ "$#" -eq 1 ]] || { usage >&2; exit 2; }
-      list_profiles
+      shift
+      [[ "$#" -le 1 ]] || { usage >&2; exit 2; }
+      list_profiles "$@"
       ;;
     help|-h|--help)
       usage
